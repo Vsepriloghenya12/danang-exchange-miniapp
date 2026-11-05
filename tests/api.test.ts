@@ -80,6 +80,7 @@ test("API persists all pairs and publishes with bounded Telegram requests", asyn
   };
 
   const rates = Object.fromEntries(EXCHANGE_RATE_PAIRS.filter(p => p.mode === "vnd").map(p => [p.base, { buy_vnd: 100.25, sell_vnd: 110.75 }]));
+  rates.EUR = { buy_vnd: 28_123.45, sell_vnd: 28_200 };
   const cross = Object.fromEntries(EXCHANGE_RATE_PAIRS.filter(p => p.mode === "g").map(p => [`${p.base}/${p.quote}`, { buy: 10.125, sell: 11.375 }]));
   assert.equal((await api("/admin/rates/today", { rates, cross })).status, 200);
   const savedRates = (await api("/rates/today")).data.data;
@@ -116,13 +117,14 @@ test("API persists all pairs and publishes with bounded Telegram requests", asyn
   assert.equal(published.data.message_id, 42);
   assert.equal(calls.at(-1)?.body.chat_id, "@other_channel");
   assert.ok(!calls.at(-1)?.body.text.includes("{{"));
+  assert.match(calls.at(-1)?.body.text, /100 USD — 10 025 vnd\n\n100 EUR — 2 812 345 vnd\n\n50 000 KZT/);
   assert.match(calls.at(-1)?.body.text, /50 000 KZT — 5 012 500 vnd\n\n5 000 THB — 501 250 vnd/);
   assert.doesNotMatch(calls.at(-1)?.body.text, /💸|💵/);
 
-  await t.test("rate posts require valid KZT and THB rates before sending to Telegram", async () => {
+  await t.test("rate posts require valid EUR, KZT and THB rates before sending to Telegram", async () => {
     const { mutateStore } = await import("../server/src/store.ts");
     const today = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Ho_Chi_Minh" });
-    for (const currency of ["KZT", "THB"] as const) {
+    for (const currency of ["EUR", "KZT", "THB"] as const) {
       for (const invalid of [undefined, 0, -1]) {
         await mutateStore(store => {
           if (invalid === undefined) delete store.ratesByDate[today].rates[currency];

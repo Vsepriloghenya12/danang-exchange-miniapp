@@ -1577,7 +1577,7 @@ router.post("/admin/faq", async (req, res) => {
 
       const todayKey = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Ho_Chi_Minh" });
       const todayRates = store.ratesByDate?.[todayKey]?.rates;
-      if ((["RUB", "USDT", "USD", "KZT", "THB"] as const).some(currency => {
+      if ((["RUB", "USDT", "USD", "EUR", "KZT", "THB"] as const).some(currency => {
         const rate = Number(todayRates?.[currency]?.buy_vnd);
         return !Number.isFinite(rate) || rate <= 0;
       })) {
@@ -1588,9 +1588,10 @@ router.post("/admin/faq", async (req, res) => {
       const rubLine = `10 000 ₽ — ${fmtSpaces(10_000 * Number(todayRates.RUB.buy_vnd))} vnd`;
       const usdtLine = `100 USDT — ${fmtSpaces(100 * Number(todayRates.USDT.buy_vnd))} vnd`;
       const usdLine = `100 USD — ${fmtSpaces(100 * Number(todayRates.USD.buy_vnd))} vnd`;
+      const eurLine = `100 EUR — ${fmtSpaces(100 * Number(todayRates!.EUR!.buy_vnd))} vnd`;
       const kztLine = `50 000 KZT — ${fmtSpaces(50_000 * Number(todayRates!.KZT!.buy_vnd))} vnd`;
       const thbLine = `5 000 THB — ${fmtSpaces(5_000 * Number(todayRates!.THB!.buy_vnd))} vnd`;
-      const ratesBlock = `${rubLine}\n\n${usdtLine}\n\n${usdLine}\n\n${kztLine}\n\n${thbLine}`;
+      const ratesBlock = `${rubLine}\n\n${usdtLine}\n\n${usdLine}\n\n${eurLine}\n\n${kztLine}\n\n${thbLine}`;
 
       // "16 февраля 2026" (без "г.")
       const dateHuman = (() => {
