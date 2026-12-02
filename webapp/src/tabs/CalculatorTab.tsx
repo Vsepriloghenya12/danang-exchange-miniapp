@@ -912,7 +912,7 @@ export default function CalculatorTab({ me, lang = "ru", mode = "client", forced
 
   const vndNote =
     isVndToVnd
-      ? (isEn ? "VND → VND: payment is available by cash or transfer; receive is available by cash, transfer, or ATM. Fee is 2%, but at least 100,000 VND." : "VND → VND: оплатить можно наличными или переводом; получить — наличными, переводом или через банкомат. Комиссия 2%, но не меньше 100,000 VND.")
+      ? (isEn ? "VND → VND: 2% fee, minimum 2,500,000 VND." : "VND → VND: комиссия 2%, минимум 2 500 000 VND.")
       : null;
 
   const thbNote =
@@ -938,7 +938,7 @@ export default function CalculatorTab({ me, lang = "ru", mode = "client", forced
 
   // Keep related guidance together and show each rule once inside the result card.
   const amountNotices: ExchangeNotice[] = [];
-  if (minSellNote) amountNotices.push({ key: "minimum", warning: true,
+  if (minSellNote && !isVndToVnd) amountNotices.push({ key: "minimum", warning: true,
     text: isEn ? `Minimum: ${minSellAmountLabel(sellCurrency)}.` : `Минимум — ${minSellAmountLabel(sellCurrency)}.` });
   if (usdNote || eurNote) amountNotices.push({ key: "banknotes", warning: invalidUsdSell || invalidUsdBuy || invalidEurSell || invalidEurBuy,
     text: [
@@ -948,8 +948,7 @@ export default function CalculatorTab({ me, lang = "ru", mode = "client", forced
     ].filter(Boolean).join(" ") });
   if (thbNote) amountNotices.push({ key: "thb", warning: invalidThbSell || invalidThbBuy,
     text: isEn ? "THB: cash only, multiples of 100 baht." : "THB: только наличные, кратно 100 бат." });
-  if (vndNote) amountNotices.push({ key: "vnd", warning: false,
-    text: isEn ? "VND → VND: pay by cash/transfer; receive by cash/transfer/ATM. Fee: 2%, at least 100,000 VND." : "VND → VND: оплата наличными/переводом; выдача наличными/переводом/в банкомате. Комиссия 2%, минимум 100 000 VND." });
+  if (vndNote) amountNotices.push({ key: "vnd", warning: invalidMinSell, text: vndNote });
   if (invalidVndSellCash) amountNotices.push({ key: "vnd-cash", warning: true,
     text: isEn ? `VND cash payment: multiples of ${fmtAmount("VND", CASH_VND_STEP)}.` : `Оплата наличными VND: кратно ${fmtAmount("VND", CASH_VND_STEP)}.` });
   if (vndAtmNote) amountNotices.push({ key: "atm", warning: invalidVndBuyAtm,
