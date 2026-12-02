@@ -2088,6 +2088,9 @@ router.post("/admin/faq", async (req, res) => {
       if (!Number.isFinite(sellAmount) || !Number.isFinite(buyAmount) || !(sellAmount > 0) || !(buyAmount > 0)) {
         return res.status(400).json({ ok: false, error: "bad_amount" });
       }
+      if (sellCurrency === "VND" && buyCurrency === "VND" && sellAmount < 2_500_000) {
+        return res.status(400).json({ ok: false, error: "minimum_amount", minimum: 2_500_000 });
+      }
       if (!allowedPay.has(payMethod) || !allowedReceive.has(receiveMethod)) {
         return res.status(400).json({ ok: false, error: "bad_method" });
       }
