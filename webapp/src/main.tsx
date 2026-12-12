@@ -5,6 +5,9 @@ import "./client-design.css";
 import "./client-pages.css";
 import App from "./App";
 import { KeyboardState } from "./lib/keyboardState";
+import { startClientDiagnostics } from "./lib/diagnostics";
+
+startClientDiagnostics();
 
 // Apply black background class immediately (prevents any "blue bleed" before React mounts)
 try {

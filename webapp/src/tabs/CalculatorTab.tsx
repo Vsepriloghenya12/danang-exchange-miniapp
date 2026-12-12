@@ -3,9 +3,11 @@ import { createPortal } from "react-dom";
 import { activitySessionId, trackActivity } from "../lib/activity";
 import { referralApi, referralError, ReferralApiError, cashcoin } from "../lib/referrals";
 import useCashCoin from "../lib/useCashCoin";
+import { reportClientIssue } from "../lib/diagnostics";
 import { createSubmissionGate } from "../lib/submissionGate";
 import { cashCoinPreview, type CashCoinBonus } from "../lib/cashcoin";
 import { cashDeliveryFee, grossForNetDelivery } from "../../../server/src/domain/delivery";
+import { minimumVndSellAmount } from "../../../server/src/domain/exchangeMinimum";
 import WhaleMark from "../components/WhaleMark";
 import CurrencyPicker from "../components/CurrencyPicker";
 import ExchangeGuidance, { type ExchangeNotice } from "../components/ExchangeGuidance";
@@ -263,11 +265,6 @@ function initialMethodSelection<T extends string>(
   return { value: null, selectedByDefault: false };
 }
 
-function amountPlaceholder(prefix: string, cur: Currency, isVndToVnd = false): string {
-  const min = isVndToVnd && cur === "VND" ? "2 500 000 VND" : minSellAmountLabel(cur);
-  return min ? `${prefix} (мин. ${min})` : prefix;
-}
-
 function requestCommentPlaceholder(receiveMethod: SelectedReceiveMethod): string {
   if (!receiveMethod) return "";
   if (receiveMethod === "cash") return "укажите адрес";
@@ -334,7 +331,6 @@ const CASH_VND_STEP = 10000;
 const USD_STEP = 100;
 const EUR_STEP = 50;
 const THB_STEP = 100;
-const MIN_VND_TO_VND = 2_500_000;
 const MIN_SELL_AMOUNTS: Partial<Record<Currency, number>> = {
   RUB: 10_000,
   USDT: 100,
@@ -342,13 +338,6 @@ const MIN_SELL_AMOUNTS: Partial<Record<Currency, number>> = {
   EUR: 100,
   THB: 10_000,
 };
-
-function minSellAmountLabel(cur: Currency): string {
-  if (MIN_SELL_AMOUNTS[cur] == null) return "";
-  const value = MIN_SELL_AMOUNTS[cur] ?? 0;
-  if (cur === "RUB") return `${fmtAmount(cur, value)} ₽`;
-  return `${fmtAmount(cur, value)} ${cur}`;
-}
 
 export default function CalculatorTab({ me, lang = "ru", mode = "client", forcedStatus, onOpenDoc }: Props) {
   const tg = getTg();
@@ -359,7 +348,6 @@ export default function CalculatorTab({ me, lang = "ru", mode = "client", forced
   const [buyTotalDraft, setBuyTotalDraft] = useState<string | null>(null);
   const amountNoticesId = useId();
   const uiMethodLabel = (m: ReceiveMethod | PayMethod) => isEn ? (m === "cash" ? "Cash" : m === "transfer" ? "Transfer" : "ATM") : methodLabel(m);
-  const uiAmountPlaceholder = (prefix: string, cur: Currency, same = false) => { const min = same && cur === "VND" ? "2 500 000 VND" : minSellAmountLabel(cur); return min ? `${prefix} (${isEn ? "min." : "мин."} ${min})` : prefix; };
   const uiCommentPlaceholder = (rm: SelectedReceiveMethod) =>
     isEn
       ? (!rm ? "select receive method first" : rm === "cash" ? "enter the address" : rm === "transfer" ? "enter transfer details" : "")
@@ -738,12 +726,12 @@ export default function CalculatorTab({ me, lang = "ru", mode = "client", forced
   const invalidVndBuyCash = false;
   const invalidVndBuyAtm =
     buyCurrency === "VND" && receiveMethod === "atm" && buyText.trim() !== "" && !isMultiple(coinPreview.totalBuy, ATM_VND_STEP);
-  const invalidMinSell =
-    sellText.trim() !== "" &&
-    sellAmount > 0 &&
-    (sellCurrency === "VND" && buyCurrency === "VND"
-      ? sellAmount < MIN_VND_TO_VND
-      : sellAmount < (MIN_SELL_AMOUNTS[sellCurrency] ?? 0));
+  const minimumSell = MIN_SELL_AMOUNTS[sellCurrency] ?? minimumVndSellAmount(sellCurrency, buyCurrency);
+  const minSellLabel = minimumSell > 0
+    ? `${minimumSell.toLocaleString(isEn ? "en-US" : "ru-RU")} ${sellCurrency === "RUB" ? "₽" : sellCurrency}`
+    : "";
+  const invalidMinSell = sellText.trim() !== "" && sellAmount > 0 && sellAmount < minimumSell;
+  const minimumAmountMessage = isEn ? `Minimum exchange amount: ${minSellLabel}.` : `Минимальная сумма обмена — ${minSellLabel}.`;
 
   const hasInvalid =
     invalidUsdSell ||
@@ -912,7 +900,7 @@ export default function CalculatorTab({ me, lang = "ru", mode = "client", forced
 
   const vndNote =
     isVndToVnd
-      ? (isEn ? "VND → VND: 2% fee, minimum 2,500,000 VND." : "VND → VND: комиссия 2%, минимум 2 500 000 VND.")
+      ? (isEn ? `VND → VND: 2% fee, minimum ${minSellLabel}.` : `VND → VND: комиссия 2%, минимум ${minSellLabel}.`)
       : null;
 
   const thbNote =
@@ -925,11 +913,7 @@ export default function CalculatorTab({ me, lang = "ru", mode = "client", forced
       ? (isEn ? "VND via ATM is paid out in multiples of 100,000." : "Получение VND через банкомат кратно 100,000.")
       : null;
 
-  const minSellNote = invalidMinSell
-    ? (isVndToVnd
-      ? (isEn ? "Minimum amount for VND → VND exchange is 2,500,000 VND." : "Минимальная сумма обмена VND → VND — 2 500 000 VND.")
-      : (isEn ? `Minimum ${sellCurrency} amount for exchange is ${minSellAmountLabel(sellCurrency)}.` : `Минимальная сумма ${sellCurrency} для обмена — ${minSellAmountLabel(sellCurrency)}.`))
-    : null;
+  const minSellNote = invalidMinSell ? minimumAmountMessage : null;
 
   const showCashDeliveryNote = delivery.feeVnd > 0;
   const deliveryNote = !delivery.available
@@ -939,7 +923,7 @@ export default function CalculatorTab({ me, lang = "ru", mode = "client", forced
   // Keep related guidance together and show each rule once inside the result card.
   const amountNotices: ExchangeNotice[] = [];
   if (minSellNote && !isVndToVnd) amountNotices.push({ key: "minimum", warning: true,
-    text: isEn ? `Minimum: ${minSellAmountLabel(sellCurrency)}.` : `Минимум — ${minSellAmountLabel(sellCurrency)}.` });
+    text: isEn ? `Minimum: ${minSellLabel}.` : `Минимум — ${minSellLabel}.` });
   if (usdNote || eurNote) amountNotices.push({ key: "banknotes", warning: invalidUsdSell || invalidUsdBuy || invalidEurSell || invalidEurBuy,
     text: [
       isEn ? "New-series cash notes only, without marks or defects." : "Только наличные нового образца, без надписей и дефектов.",
@@ -1108,9 +1092,9 @@ export default function CalculatorTab({ me, lang = "ru", mode = "client", forced
         },
         body: JSON.stringify(payload),
       });
-      const json = await res.json().catch(() => ({}));
+      const json = await res.json();
       if (!json?.ok) {
-        const err = referralError(String(json?.error || "fail"));
+        const err = json?.error === "minimum_amount" ? minimumAmountMessage : referralError(String(json?.error || "fail"));
         void refreshWallet().catch(() => {});
         tg?.HapticFeedback?.notificationOccurred?.("error");
         tg?.showAlert?.(`Ошибка: ${err}`);
@@ -1124,10 +1108,11 @@ export default function CalculatorTab({ me, lang = "ru", mode = "client", forced
         cashcoin: json?.cashcoin as CashCoinBonus | undefined,
       };
     } catch (e: any) {
+      if (!(e instanceof ReferralApiError)) reportClientIssue("exchange_submit_failed", e);
       tg?.HapticFeedback?.notificationOccurred?.("error");
       void refreshWallet().catch(() => {});
       tg?.showAlert?.(e instanceof ReferralApiError
-        ? e.message
+        ? (e.code === "minimum_amount" ? minimumAmountMessage : e.message)
         : (isEn ? "Could not confirm submission. Check your request history before trying again." : "Не удалось получить подтверждение отправки. Проверьте историю заявок перед повторной попыткой."));
       return null;
     }
@@ -1269,8 +1254,8 @@ export default function CalculatorTab({ me, lang = "ru", mode = "client", forced
           <div className="cx-amtCard">
             <div className="cx-amtLabel">
               <span>{isEn ? "You give" : "Вы отдаёте"}</span>
-              {isVndToVnd || minSellAmountLabel(sellCurrency) ? (
-                <span className="cx-amtLabelHint">{isEn ? "min." : "мин."} {isVndToVnd ? "2 500 000 VND" : minSellAmountLabel(sellCurrency)}</span>
+              {minSellLabel ? (
+                <span className="cx-amtLabelHint">{isEn ? "min." : "мин."} {minSellLabel}</span>
               ) : null}
             </div>
             <div className="cx-amtRow">

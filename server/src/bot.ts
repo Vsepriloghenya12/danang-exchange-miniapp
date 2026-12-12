@@ -1,5 +1,7 @@
 import { Telegraf, Markup } from "telegraf";
 import { randomUUID } from "node:crypto";
+import { appLog, errorDetails, telegramDetails } from "./diagnostics.js";
+import { minimumVndSellAmount } from "./domain/exchangeMinimum.js";
 import { prepareReferralRequest } from "./referrals.js";
 import { activitySession, recordActivity } from "./activity.js";
 import { USER_STATUS_LABELS_RU, type UserStatus } from "./domain/status.js";
@@ -314,6 +316,12 @@ export function createBot(opts: {
         await ctx.reply("Проверьте валюты и суммы обмена.");
         return;
       }
+      const minimum = minimumVndSellAmount(sellCur, buyCur);
+      if (minimum > 0 && reqObj.sellAmount < minimum) {
+        appLog("warn", "request_create_rejected", { source: "bot", code: "minimum_amount", minimum });
+        await ctx.reply(`Минимальная сумма обмена ${sellCur} → ${buyCur} — ${minimum.toLocaleString("ru-RU")} VND.`);
+        return;
+      }
       const { store } = await mutateStore((store) => {
         store.requests = store.requests || [];
         prepareReferralRequest(store, reqObj);
@@ -321,6 +329,7 @@ export function createBot(opts: {
       });
 
       const shortId = id.slice(-6);
+      appLog("info", "request_saved", { orderId: shortId, source: "bot" });
       const text =
         `💱 Новая заявка (в работе)
 ` +
@@ -351,7 +360,8 @@ export function createBot(opts: {
 
       try {
         if (reqGroupChatId) {
-          await ctx.telegram.sendMessage(reqGroupChatId, text, ({ disable_web_page_preview: true } as any));
+          const message = await ctx.telegram.sendMessage(reqGroupChatId, text, ({ disable_web_page_preview: true } as any));
+          appLog("info", "request_telegram_sent", { orderId: shortId, destination: "group", messageId: message.message_id });
         } else {
           // If no group is set, fall back to private notifications (best-effort)
           const recipients = ownerIds.length
@@ -362,12 +372,17 @@ export function createBot(opts: {
           let wa = opts.webappUrl || "";
           if (wa && !/^https?:\/\//i.test(wa)) wa = "https://" + wa;
           const kb = wa ? Markup.inlineKeyboard([Markup.button.webApp("Открыть админку", wa)]) : undefined;
+          if (!recipients.length) appLog("warn", "request_telegram_skipped", { orderId: shortId, reason: "no_destination" });
           for (const rid of recipients) {
-            await ctx.telegram.sendMessage(rid, text, kb ? kb : undefined);
+            const message = await ctx.telegram.sendMessage(rid, text, kb ? kb : undefined);
+            appLog("info", "request_telegram_sent", { orderId: shortId, destination: "owner", messageId: message.message_id });
           }
         }
       } catch (e: any) {
-        console.error("REQUEST GROUP NOTIFY FAIL:", e);
+        appLog("error", "request_telegram_failed", {
+          orderId: shortId, destination: reqGroupChatId ? "group" : "owner",
+          ...(e?.response ? telegramDetails(e.response) : errorDetails(e)),
+        });
       }
 
       // Acknowledge to the user

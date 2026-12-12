@@ -1,5 +1,7 @@
 import express from "express";
 import { randomUUID } from "node:crypto";
+import { appLog, errorDetails, logApiRequest, logClientReport, telegramDetails } from "./diagnostics.js";
+import { minimumVndSellAmount } from "./domain/exchangeMinimum.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -128,8 +130,8 @@ function testBonusCreditsEnabled() {
     process.env.RAILWAY_SERVICE_ID === "1c1b2d05-972a-458a-b30c-606e2264e467";
 }
 
-async function readCashCoinStore() {
-  const store = await readStore();
+async function readCashCoinStore(snapshot?: Awaited<ReturnType<typeof readStore>>) {
+  const store = snapshot ?? await readStore();
   if (!store.bonusLedger.some(entry => entry.currency !== "CashCoin")) return store;
   return (await mutateStore(s => migrateLegacyBonuses(s))).store;
 }
@@ -168,6 +170,8 @@ export function createApiRouter(opts: {
   ownerTgIds?: number[];
 }) {
   const router = express.Router();
+  router.use(logApiRequest);
+  router.post("/client-diagnostics", logClientReport);
 
   function isOwnerId(userId: number) {
     const list = Array.isArray(opts.ownerTgIds) ? opts.ownerTgIds : [];
@@ -241,7 +245,7 @@ export function createApiRouter(opts: {
     return "https://t.me";
   }
 
-  async function requireAuth(req: express.Request) {
+  async function requireAuth(req: express.Request, readProfile = false) {
     const auth = (req.headers.authorization as string | undefined) || "";
     const initFromAuth = auth.startsWith("tma ") ? auth.slice(4) : undefined;
     const initFromHeader = req.headers["x-telegram-init-data"] as string | undefined;
@@ -253,11 +257,15 @@ export function createApiRouter(opts: {
 
     const v = validateTelegramInitData(initData, opts.botToken);
 
-    const up = await upsertUserFromTelegram(v.user, v.raw.start_param);
+    const snapshot = readProfile ? await readStore() : undefined;
+    const profile = snapshot?.users[String(v.user.id)];
+    const needsAttribution = /^ref_\d+$/.test(v.raw.start_param || "") && !profile?.referred_by;
+    const canReuse = !!profile?.referral_code && !needsAttribution;
+    const up = canReuse ? profile : await upsertUserFromTelegram(v.user, v.raw.start_param);
     const status = (up?.status ?? "standard") as UserStatus;
     const isOwner = isOwnerId(v.user.id);
 
-    const store = await readStore();
+    const store = (canReuse ? snapshot : undefined) ?? await readStore();
     const adminIds = Array.isArray((store.config as any)?.adminTgIds) ? (store.config as any).adminTgIds : [];
     const isAdmin = adminIds.includes(v.user.id);
 
@@ -269,7 +277,7 @@ export function createApiRouter(opts: {
     // Blacklist should not lock out staff/owner.
     const blocked = !isOwner && !isAdmin && blockedRaw;
 
-    return { user: v.user, status, isOwner, isAdmin, blocked };
+    return { user: v.user, status, isOwner, isAdmin, blocked, store };
   }
 
   // Admin access for a standalone PC dashboard.
@@ -317,9 +325,9 @@ export function createApiRouter(opts: {
 
   router.get("/referrals", async (req, res) => {
     try {
-      const { user, blocked } = await requireAuth(req);
+      const { user, blocked, store: accountSnapshot } = await requireAuth(req, true);
       if (blocked) return res.status(403).json({ ok: false, error: "blocked" });
-      const store = await readCashCoinStore();
+      const store = await readCashCoinStore(accountSnapshot);
       const username = String(process.env.BOT_USERNAME || await getBotUsername() || "").replace(/^@/, "");
       const account = store.users[String(user.id)];
       res.setHeader("Cache-Control", "no-store");
@@ -705,15 +713,33 @@ export function createApiRouter(opts: {
     return `${raw.slice(0, Math.max(0, maxLen - 1)).trimEnd()}…`;
   }
 
-  async function sendTelegramRequestNotification(chatId: number, text: string, attachmentImageUrl?: string): Promise<any> {
+  async function sendTelegramRequestNotification(
+    chatId: number, text: string, attachmentImageUrl: string | undefined,
+    context: { orderId: string; traceId: string; destination: "group" | "owner" },
+  ) {
+    const send = async (method: string, init: RequestInit) => {
+      try {
+        const response = await fetch(`https://api.telegram.org/bot${opts.botToken}/${method}`, {
+          ...init, method: "POST", signal: AbortSignal.timeout(5_000),
+        });
+        const reply = await response.json();
+        if (response.ok && reply?.ok) {
+          appLog("info", "request_telegram_sent", { ...context, method, messageId: reply.result?.message_id });
+          return true;
+        }
+        appLog("warn", "request_telegram_failed", {
+          ...context, method, httpStatus: response.status, ...telegramDetails(reply),
+        });
+      } catch (error) {
+        appLog("error", "request_telegram_failed", { ...context, method, ...errorDetails(error) });
+      }
+      return false;
+    };
     const sendText = async () => {
-      const tgRes = await fetch(`https://api.telegram.org/bot${opts.botToken}/sendMessage`, {
-        method: "POST",
+      return send("sendMessage", {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true }),
-        signal: AbortSignal.timeout(5_000)
       });
-      return await tgRes.json();
     };
 
     if (!attachmentImageUrl) {
@@ -735,14 +761,10 @@ export function createApiRouter(opts: {
       form.append('caption', trimTelegramCaption(text));
       form.append(field, new Blob([buf], { type: file.mime }), file.filename);
 
-      const tgRes = await fetch(`https://api.telegram.org/bot${opts.botToken}/${method}`, {
-        method: 'POST',
-        body: form as any,
-        signal: AbortSignal.timeout(5_000)
-      });
-      const tgJson: any = await tgRes.json();
-      if (tgJson?.ok) return tgJson;
-    } catch {}
+      if (await send(method, { body: form })) return true;
+    } catch (error) {
+      appLog("warn", "request_attachment_failed", { ...context, ...errorDetails(error) });
+    }
 
     return await sendText();
   }
@@ -2042,6 +2064,10 @@ router.post("/admin/faq", async (req, res) => {
       const { user, blocked, status } = await requireAuth(req);
       if (blocked) return res.status(403).json({ ok: false, error: "blocked" });
       const p = req.body || {};
+      const minimum = minimumVndSellAmount(String(p.sellCurrency), String(p.buyCurrency));
+      if (minimum > 0 && Number(p.sellAmount) < minimum) {
+        return res.status(400).json({ ok: false, error: "minimum_amount", minimum });
+      }
       const store = await readCashCoinStore();
       let bonus;
       try {
@@ -2088,8 +2114,9 @@ router.post("/admin/faq", async (req, res) => {
       if (!Number.isFinite(sellAmount) || !Number.isFinite(buyAmount) || !(sellAmount > 0) || !(buyAmount > 0)) {
         return res.status(400).json({ ok: false, error: "bad_amount" });
       }
-      if (sellCurrency === "VND" && buyCurrency === "VND" && sellAmount < 2_500_000) {
-        return res.status(400).json({ ok: false, error: "minimum_amount", minimum: 2_500_000 });
+      const minimum = minimumVndSellAmount(sellCurrency, buyCurrency);
+      if (minimum > 0 && sellAmount < minimum) {
+        return res.status(400).json({ ok: false, error: "minimum_amount", minimum });
       }
       if (!allowedPay.has(payMethod) || !allowedReceive.has(receiveMethod)) {
         return res.status(400).json({ ok: false, error: "bad_method" });
@@ -2169,6 +2196,8 @@ router.post("/admin/faq", async (req, res) => {
         };
       });
       const configSnapshot = result.config;
+      const logContext = { orderId: request.id.slice(-6), traceId: res.locals.traceId };
+      appLog("info", "request_saved", logContext);
 
       // Notify: post into requests group (preferred), fallback to private admins if not configured
       try {
@@ -2215,7 +2244,7 @@ router.post("/admin/faq", async (req, res) => {
 	          Number(configSnapshot?.requestsGroupChatId) || envReqGroup || Number(configSnapshot?.groupChatId) || envGroup;
 
         if (reqGroupChatId && Number.isFinite(reqGroupChatId)) {
-          await sendTelegramRequestNotification(reqGroupChatId, text, attachmentImageUrl);
+          await sendTelegramRequestNotification(reqGroupChatId, text, attachmentImageUrl, { ...logContext, destination: "group" });
         } else {
           const recipients = (Array.isArray(opts.ownerTgIds) && opts.ownerTgIds.length)
             ? opts.ownerTgIds
@@ -2224,15 +2253,19 @@ router.post("/admin/faq", async (req, res) => {
 	            : Array.isArray(configSnapshot?.adminTgIds)
 	            ? (configSnapshot.adminTgIds as number[])
             : [];
+          if (!recipients.length) appLog("warn", "request_telegram_skipped", { ...logContext, reason: "no_destination" });
           for (const rid of recipients) {
-            await sendTelegramRequestNotification(rid, text, attachmentImageUrl);
+            await sendTelegramRequestNotification(rid, text, attachmentImageUrl, { ...logContext, destination: "owner" });
           }
         }
-      } catch {}
+      } catch (error) {
+        appLog("error", "request_telegram_failed", { ...logContext, ...errorDetails(error) });
+      }
 
       res.json({ ok: true, id: request.id, state: request.state, hasSavedContact, needsManualManagerContact, cashcoin: request.cashcoin });
     } catch (e: any) {
       const message = String(e?.message || "auth_failed");
+      appLog("warn", "request_create_rejected", { traceId: res.locals.traceId, ...errorDetails(e) });
       if (message === "bad_image") {
         return res.status(400).json({ ok: false, error: "bad_image" });
       }

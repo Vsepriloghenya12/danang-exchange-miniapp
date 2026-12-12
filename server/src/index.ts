@@ -11,6 +11,7 @@ import { createApiRouter } from "./routes.js";
 import { createBot } from "./bot.js";
 import { startMarketUpdater } from "./marketRates.js";
 import { ensureSchema, HAS_DATABASE } from "./db.js";
+import { appLog, errorDetails, telegramDetails } from "./diagnostics.js";
 
 dotenv.config();
 
@@ -118,21 +119,24 @@ const WEBHOOK_SECRET = createHash("sha256").update(BOT_TOKEN).digest("hex").slic
 const WEBHOOK_PATH = process.env.WEBHOOK_PATH || `/tg-webhook-${WEBHOOK_SECRET}`;
 
 function httpLogger(app: express.Express) {
-  // Basic HTTP request logging (visible in Railway logs)
   app.use((req, res, next) => {
     const start = process.hrtime.bigint();
     res.on("finish", () => {
+      if (req.path.startsWith("/api/")) return;
       const ms = Number(process.hrtime.bigint() - start) / 1e6;
-      const ip = String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "")
-        .split(",")[0]
-        .trim();
-      const ua = String(req.headers["user-agent"] || "");
-      console.log(
-        `[HTTP] ${req.method} ${req.originalUrl} -> ${res.statusCode} (${ms.toFixed(1)}ms) ip=${ip} ua=${ua.slice(0, 80)}`
-      );
+      if (res.statusCode < 400 && ms < 1_000) return;
+      const route = req.path === WEBHOOK_PATH ? "telegram_webhook" : "web";
+      appLog(res.statusCode >= 500 ? "error" : "warn", "web_request", {
+        method: req.method, route, status: res.statusCode, ms: Math.round(ms),
+      });
     });
     next();
   });
+}
+
+function logBotError(error: unknown) {
+  const response = (error as { response?: unknown } | null)?.response;
+  appLog("error", "bot_error", response ? telegramDetails(response) : errorDetails(error));
 }
 
 async function startApiOnly() {
@@ -204,7 +208,7 @@ async function startBotOnly() {
 
   process.on("unhandledRejection", (e) => console.error("UNHANDLED REJECTION:", e));
   process.on("uncaughtException", (e) => console.error("UNCAUGHT EXCEPTION:", e));
-  bot.catch((err) => console.error("BOT ERROR:", err));
+  bot.catch(logBotError);
 
   const app = express();
   app.use(express.json({ limit: "5mb" }));
@@ -230,7 +234,7 @@ async function startBotOnly() {
 
     const full = `${BASE_URL}${WEBHOOK_PATH}`;
     await bot.telegram.setWebhook(full);
-    console.log(`✅ Webhook set: ${full}`);
+    appLog("info", "telegram_webhook_configured");
   });
 
   process.once("SIGINT", () => {
@@ -298,7 +302,7 @@ async function startMonolith() {
 
   process.on("unhandledRejection", (e) => console.error("UNHANDLED REJECTION:", e));
   process.on("uncaughtException", (e) => console.error("UNCAUGHT EXCEPTION:", e));
-  bot.catch((err) => console.error("BOT ERROR:", err));
+  bot.catch(logBotError);
   app.use(bot.webhookCallback(WEBHOOK_PATH));
 
   const server = app.listen(PORT, async () => {
@@ -316,7 +320,7 @@ async function startMonolith() {
 
     const full = `${BASE_URL}${WEBHOOK_PATH}`;
     await bot.telegram.setWebhook(full);
-    console.log(`✅ Webhook set: ${full}`);
+    appLog("info", "telegram_webhook_configured");
   });
 
   process.once("SIGINT", () => {

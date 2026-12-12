@@ -1,20 +1,21 @@
 import { useCallback, useEffect, useState } from "react";
-import { referralApi, type MyReferrals } from "./referrals";
+import type { MyReferrals } from "./referrals";
+import { cachedReferralWallet, loadReferralWallet } from "./referralWallet";
 
 export default function useCashCoin(token: string, enabled: boolean) {
   const [wallet, setWallet] = useState<MyReferrals | null>(null);
   const refresh = useCallback(async () => {
     if (!enabled || !token || token === "demo") return;
-    const data = await referralApi<MyReferrals>(token, "/referrals");
+    const data = await loadReferralWallet(token, true);
     setWallet(data);
     return data;
   }, [token, enabled]);
   useEffect(() => {
     let live = true;
-    setWallet(null);
+    setWallet(enabled ? cachedReferralWallet(token) ?? null : null);
     const load = () => {
       if (!enabled || !token || token === "demo" || document.visibilityState === "hidden") return;
-      referralApi<MyReferrals>(token, "/referrals").then(data => { if (live) setWallet(data); }).catch(() => {});
+      loadReferralWallet(token).then(data => { if (live) setWallet(data); }).catch(() => {});
     };
     load();
     document.addEventListener("visibilitychange", load);
