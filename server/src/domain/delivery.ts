@@ -4,8 +4,10 @@ const FREE_DELIVERY_FROM: Record<string, number> = { RUB: 20_000, USD: 200, EUR:
 export type DeliveryInput = { sellCurrency: string; buyCurrency: string; sellAmount: number; buyAmount: number; payMethod?: string | null; receiveMethod?: string | null; status?: string };
 export function cashDeliveryFee(input: DeliveryInput, vndToBuy: number) {
   const below = (currency: string, amount: number) => amount > 0 && amount < (FREE_DELIVERY_FROM[currency] ?? 0);
-  const paid = input.status !== 'gold' && (input.payMethod === 'cash' || input.receiveMethod === 'cash') &&
+  const cashPickupForVndExchange = input.sellCurrency === 'VND' && input.buyCurrency === 'VND' && input.payMethod === 'cash';
+  const cashSideBelowThreshold = (input.payMethod === 'cash' || input.receiveMethod === 'cash') &&
     (below(input.sellCurrency, input.sellAmount) || below(input.buyCurrency, input.buyAmount));
+  const paid = input.status !== 'gold' && (cashPickupForVndExchange || cashSideBelowThreshold);
   const feeVnd = paid ? DELIVERY_FEE_VND : 0;
   const conversion = input.buyCurrency === 'VND' ? 1 : vndToBuy;
   const available = !paid || Number.isFinite(conversion) && conversion > 0;
