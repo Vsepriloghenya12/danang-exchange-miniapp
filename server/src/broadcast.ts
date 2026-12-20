@@ -1,6 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import express from "express";
 import type { Request, Response, NextFunction } from "express";
+import { Agent } from "undici";
 import { getPool, HAS_DATABASE } from "./db.js";
 import { appLog, errorDetails, telegramDetails } from "./diagnostics.js";
 import { readStore, normUsername } from "./store.js";
@@ -14,6 +15,8 @@ const mediaTypes = new Map([
 
 const parseMultipart = express.raw({ type: "multipart/form-data", limit: "51mb", inflate: false });
 const parseLegacyJson = express.json({ limit: "15mb", inflate: false });
+// A closed idle connection must not interfere with a new Telegram send.
+const broadcastDispatcher = new Agent({ connections: 2, pipelining: 0, allowH2: false });
 
 export function isBroadcastUpload(req: Request) {
   return req.method === "POST" && /^\/api\/admin\/broadcasts(?:\/test)?\/?$/i.test(req.path);
@@ -160,6 +163,11 @@ type Job = {
   consecutive_unknown: number;
 };
 type Outcome = { state: "sent" | "unavailable" | "failed" | "unknown" | "retry" | "halt"; fileId?: string; reason?: string; retryAfter?: number };
+type Delivery = Outcome & {
+  method: "sendPhoto" | "sendVideo" | "sendMessage";
+  mediaBytes?: number;
+  httpStatus?: number;
+};
 
 export async function sendBroadcastTest(token: string, recipient: number, body: Record<string, unknown>, file?: File | null) {
   const message = await parseBroadcast(body, file);
@@ -168,10 +176,11 @@ export async function sendBroadcastTest(token: string, recipient: number, body: 
   });
 }
 
-async function deliver(token: string, job: Job): Promise<Outcome> {
+async function deliver(token: string, job: Job): Promise<Delivery> {
   const spec = job.mime ? mediaTypes.get(job.mime) : undefined;
   const field = spec?.field;
   const method = field === "photo" ? "sendPhoto" : field === "video" ? "sendVideo" : "sendMessage";
+  const context = { method, mediaBytes: job.media?.length } as const;
   const args: Record<string, unknown> = {
     chat_id: job.recipients[job.next_index],
     ...(field ? { caption: job.payload.text } : { text: job.payload.text, link_preview_options: { is_disabled: true } }),
@@ -185,32 +194,35 @@ async function deliver(token: string, job: Job): Promise<Outcome> {
     init = { body: form };
   } else {
     if (field) {
-      if (!job.file_id) return { state: "halt", reason: "missing_media" };
+      if (!job.file_id) return { ...context, state: "halt", reason: "missing_media" };
       args[field] = job.file_id;
     }
     init = { headers: { "content-type": "application/json" }, body: JSON.stringify(args) };
   }
   try {
-    const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-      ...init, method: "POST", signal: AbortSignal.timeout(field && !job.file_id ? 100_000 : 10_000),
-    });
-    const reply = await response.json();
+    const request: RequestInit & { dispatcher: Agent } = {
+      ...init, method: "POST", dispatcher: broadcastDispatcher,
+      signal: AbortSignal.timeout(field && !job.file_id ? 100_000 : 10_000),
+    };
+    const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, request);
+    const responseContext = { ...context, httpStatus: response.status };
+    const reply = await response.json().catch(() => null);
     if (response.ok && reply?.ok && Number.isInteger(reply.result?.message_id)) {
       const fileId = field === "photo" ? reply.result.photo?.at(-1)?.file_id
         : field === "video" ? reply.result.video?.file_id : undefined;
-      return { state: "sent", fileId: typeof fileId === "string" ? fileId : undefined };
+      return { ...responseContext, state: "sent", fileId: typeof fileId === "string" ? fileId : undefined };
     }
     const info = telegramDetails(reply);
     const reason = String(info.reason);
     const code = Number(info.telegramCode || response.status);
-    if (code === 429) return { state: "retry", retryAfter: Math.max(1, Number(info.retryAfterSeconds) || 30), reason };
-    if (code === 403 || reason === "chat_not_found") return { state: "unavailable", reason };
-    if (code === 400 || code === 401) return { state: "halt", reason };
-    if (!reply || code >= 500) return { state: "unknown", reason };
-    return { state: "failed", reason };
+    if (code === 429) return { ...responseContext, state: "retry", retryAfter: Math.max(1, Number(info.retryAfterSeconds) || 30), reason };
+    if (code === 403 || reason === "chat_not_found") return { ...responseContext, state: "unavailable", reason };
+    if (code === 400 || code === 401) return { ...responseContext, state: "halt", reason };
+    if (!reply || code >= 500 || reply.ok) return { ...responseContext, state: "unknown", reason };
+    return { ...responseContext, state: "failed", reason };
   } catch (error) {
     const details = errorDetails(error);
-    return { state: "unknown", reason: String(details.errorCode || details.errorType) };
+    return { ...context, state: "unknown", reason: String(details.errorCode || details.errorType) };
   }
 }
 

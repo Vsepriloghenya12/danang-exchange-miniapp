@@ -366,7 +366,10 @@ export function createApiRouter(opts: {
       const { body, file } = await readBroadcastUpload(req);
       const result = await sendBroadcastTest(opts.botToken, recipient, body, file);
       if (result.state === "sent") return res.json({ ok: true });
-      appLog("warn", "broadcast_test_failed", { outcome: result.state, reason: result.reason });
+      appLog("warn", "broadcast_test_failed", {
+        outcome: result.state, reason: result.reason, method: result.method,
+        mediaBytes: result.mediaBytes, telegramStatus: result.httpStatus,
+      });
       if (result.state === "unavailable") {
         return res.status(409).json({ ok: false, error: "Откройте личный чат с ботом и нажмите «Запустить». Если бот заблокирован, разблокируйте его." });
       }
@@ -375,6 +378,9 @@ export function createApiRouter(opts: {
         return res.status(429).json({ ok: false, error: `Telegram просит подождать ${seconds} сек. и повторить.` });
       }
       if (result.state === "unknown") {
+        if (result.reason === "ECONNRESET" || result.reason === "UND_ERR_SOCKET") {
+          return res.status(502).json({ ok: false, error: "Соединение с Telegram оборвалось. Если теста нет в личном чате с ботом, отправьте его ещё раз." });
+        }
         return res.status(502).json({ ok: false, error: "Telegram не подтвердил отправку. Проверьте личный чат с ботом перед повтором." });
       }
       return res.status(502).json({ ok: false, error: "Telegram отклонил сообщение. Проверьте файл, текст и ссылку кнопки." });
