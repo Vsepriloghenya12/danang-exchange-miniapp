@@ -1,6 +1,6 @@
 import express from "express";
 import { randomUUID } from "node:crypto";
-import { broadcastAudience, BroadcastInputError, broadcastsAvailable, listBroadcasts, queueBroadcast } from "./broadcast.js";
+import { broadcastAudience, BroadcastInputError, broadcastsAvailable, listBroadcasts, parseBroadcastUpload, queueBroadcast, readBroadcastUpload, sendBroadcastTest } from "./broadcast.js";
 import { appLog, errorDetails, logApiRequest, logClientReport, telegramDetails } from "./diagnostics.js";
 import { minimumVndSellAmount } from "./domain/exchangeMinimum.js";
 import * as fs from "node:fs";
@@ -310,7 +310,22 @@ export function createApiRouter(opts: {
     return a;
   }
 
-  const broadcastOwners = [...(opts.ownerTgIds ?? []), ...(opts.ownerTgId ? [opts.ownerTgId] : [])];
+  const broadcastOwners = [...new Set([...(opts.ownerTgIds ?? []), opts.ownerTgId]
+    .filter((id): id is number => typeof id === "number" && Number.isSafeInteger(id) && id > 0))];
+  let broadcastUploadBusy = false;
+  const acceptBroadcastUpload: express.RequestHandler = async (req, res, next) => {
+    try {
+      const owner = await requireAdmin(req);
+      if (!owner.isOwner) return res.status(403).json({ ok: false, error: "Рассылка доступна владельцу." });
+      res.locals.broadcastOwnerId = owner.user.id;
+    } catch { return res.status(401).json({ ok: false, error: "Снова войдите в админку." }); }
+    if (res.destroyed) return;
+    if (!broadcastsAvailable()) return res.status(503).json({ ok: false, error: "Рассылка в этом окружении недоступна." });
+    if (broadcastUploadBusy) return res.status(429).json({ ok: false, error: "Дождитесь окончания предыдущей загрузки." });
+    broadcastUploadBusy = true;
+    res.once("close", () => { broadcastUploadBusy = false; });
+    next();
+  };
 
   router.get("/admin/broadcasts", async (req, res) => {
     try {
@@ -327,18 +342,46 @@ export function createApiRouter(opts: {
     }
   });
 
-  router.post("/admin/broadcasts", async (req, res) => {
+  router.post("/admin/broadcasts", acceptBroadcastUpload, parseBroadcastUpload, async (req, res) => {
     try {
-      if (!(await requireAdmin(req)).isOwner) return res.sendStatus(403);
-    } catch { return res.sendStatus(401); }
-    if (!broadcastsAvailable()) return res.status(503).json({ ok: false, error: "Рассылка в этом окружении недоступна." });
-    try {
-      const id = await queueBroadcast(opts.botToken, broadcastOwners, req.body);
+      const { body, file } = await readBroadcastUpload(req);
+      const id = await queueBroadcast(opts.botToken, broadcastOwners, body, file);
       return res.status(202).json({ ok: true, id });
     } catch (error) {
       if (error instanceof BroadcastInputError) return res.status(400).json({ ok: false, error: error.message });
       appLog("error", "broadcast_queue_error", errorDetails(error));
       return res.status(500).json({ ok: false, error: "Не удалось подтвердить запуск. Проверьте историю рассылок." });
+    }
+  });
+
+  router.post("/admin/broadcasts/test", acceptBroadcastUpload, parseBroadcastUpload, async (req, res) => {
+    const ownerId = Number(res.locals.broadcastOwnerId);
+    // The shared web key can only route to the sole configured owner.
+    // A Telegram sign-in identifies the actual owner when there are several.
+    const recipient = ownerId > 0 ? ownerId : broadcastOwners.length === 1 ? broadcastOwners[0] : undefined;
+    if (!recipient) {
+      return res.status(409).json({ ok: false, error: "Войдите как владелец через Telegram, чтобы отправить тест в свой чат." });
+    }
+    try {
+      const { body, file } = await readBroadcastUpload(req);
+      const result = await sendBroadcastTest(opts.botToken, recipient, body, file);
+      if (result.state === "sent") return res.json({ ok: true });
+      appLog("warn", "broadcast_test_failed", { outcome: result.state, reason: result.reason });
+      if (result.state === "unavailable") {
+        return res.status(409).json({ ok: false, error: "Откройте личный чат с ботом и нажмите «Запустить». Если бот заблокирован, разблокируйте его." });
+      }
+      if (result.state === "retry") {
+        const seconds = Math.ceil(result.retryAfter || 30);
+        return res.status(429).json({ ok: false, error: `Telegram просит подождать ${seconds} сек. и повторить.` });
+      }
+      if (result.state === "unknown") {
+        return res.status(502).json({ ok: false, error: "Telegram не подтвердил отправку. Проверьте личный чат с ботом перед повтором." });
+      }
+      return res.status(502).json({ ok: false, error: "Telegram отклонил сообщение. Проверьте файл, текст и ссылку кнопки." });
+    } catch (error) {
+      if (error instanceof BroadcastInputError) return res.status(400).json({ ok: false, error: error.message });
+      appLog("error", "broadcast_test_error", errorDetails(error));
+      return res.status(500).json({ ok: false, error: "Не удалось отправить тест. Проверьте личный чат с ботом." });
     }
   });
 

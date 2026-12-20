@@ -1,14 +1,35 @@
 import { setTimeout as delay } from "node:timers/promises";
+import express from "express";
+import type { Request, Response, NextFunction } from "express";
 import { getPool, HAS_DATABASE } from "./db.js";
 import { appLog, errorDetails, telegramDetails } from "./diagnostics.js";
 import { readStore, normUsername } from "./store.js";
 
 const production = "1388847b-0687-4408-baee-eb90d31ddfb0";
 const mediaTypes = new Map([
-  ["image/jpeg", { field: "photo", filename: "news.jpg", limit: 5 }],
-  ["image/png", { field: "photo", filename: "news.png", limit: 5 }],
-  ["video/mp4", { field: "video", filename: "news.mp4", limit: 10 }],
+  ["image/jpeg", { field: "photo", filename: "news.jpg", limit: 10 }],
+  ["image/png", { field: "photo", filename: "news.png", limit: 10 }],
+  ["video/mp4", { field: "video", filename: "news.mp4", limit: 50 }],
 ]);
+
+const parseMultipart = express.raw({ type: "multipart/form-data", limit: "51mb", inflate: false });
+const parseLegacyJson = express.json({ limit: "15mb", inflate: false });
+
+export function isBroadcastUpload(req: Request) {
+  return req.method === "POST" && /^\/api\/admin\/broadcasts(?:\/test)?\/?$/i.test(req.path);
+}
+
+export function parseBroadcastUpload(req: Request, res: Response, next: NextFunction) {
+  const parser = req.is("multipart/form-data") ? parseMultipart : parseLegacyJson;
+  parser(req, res, (error?: { status?: number }) => {
+    if (!error) { next(); return; }
+    if (error.status === 413) {
+      res.status(413).json({ ok: false, error: "Файл превышает лимит Telegram. Фото до 10 МБ, видео до 50 МБ." });
+      return;
+    }
+    res.status(400).json({ ok: false, error: "Не удалось прочитать сообщение или файл." });
+  });
+}
 
 export const broadcastsAvailable = () => HAS_DATABASE &&
   (!process.env.RAILWAY_ENVIRONMENT_ID || process.env.RAILWAY_ENVIRONMENT_ID === production);
@@ -26,7 +47,34 @@ export async function broadcastAudience(ownerIds: number[]) {
 
 export class BroadcastInputError extends Error {}
 
-function parseBroadcast(body: Record<string, unknown> | undefined) {
+export async function readBroadcastUpload(req: Request) {
+  if (!req.is("multipart/form-data")) return { body: req.body as Record<string, unknown> };
+  let form: FormData;
+  try {
+    form = await new Response(new Uint8Array(req.body), {
+      headers: { "content-type": String(req.get("content-type")) },
+    }).formData();
+  } catch {
+    throw new BroadcastInputError("Не удалось прочитать вложение.");
+  }
+  req.body = undefined;
+  const file = form.get("file");
+  if (typeof file === "string") throw new BroadcastInputError("Выберите JPG, PNG или видео MP4.");
+  const body: Record<string, unknown> = {
+    id: form.get("id"), text: form.get("text"), buttonLabel: form.get("buttonLabel"), buttonUrl: form.get("buttonUrl"),
+    expectedAudience: Number(form.get("expectedAudience")),
+  };
+  return { body, file };
+}
+
+function mediaSpec(mime: string, size: number) {
+  const spec = mediaTypes.get(mime);
+  if (!spec) throw new BroadcastInputError("Выберите JPG, PNG или видео MP4.");
+  if (!size) throw new BroadcastInputError("Выбранный файл пуст.");
+  if (size > spec.limit * 1024 * 1024) throw new BroadcastInputError(`Telegram принимает этот тип файла до ${spec.limit} МБ.`);
+}
+
+async function parseBroadcast(body: Record<string, unknown> | undefined, file?: File | null) {
   if (typeof body?.id !== "string" ||
       !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(body.id)) {
     throw new BroadcastInputError("Не удалось определить номер рассылки. Откройте предпросмотр заново.");
@@ -49,20 +97,22 @@ function parseBroadcast(body: Record<string, unknown> | undefined) {
   }
   let media: Buffer | null = null;
   let mime: string | null = null;
-  if (body.media) {
+  if (file) {
+    mime = file.type;
+    mediaSpec(mime, file.size);
+    media = Buffer.from(await file.arrayBuffer());
+  } else if (body.media) {
     const match = typeof body.media === "string" && /^data:([^;,]+);base64,([A-Za-z0-9+/]+={0,2})$/.exec(body.media);
-    const spec = match ? mediaTypes.get(match[1]) : undefined;
-    if (!match || !spec) throw new BroadcastInputError("Выберите JPG, PNG или видео MP4.");
+    if (!match) throw new BroadcastInputError("Выберите JPG, PNG или видео MP4.");
     media = Buffer.from(match[2], "base64");
     mime = match[1];
-    if (!media.length || media.length > spec.limit * 1024 * 1024) {
-      throw new BroadcastInputError(`Максимальный размер файла — ${spec.limit} МБ.`);
-    }
+    mediaSpec(mime, media.length);
   }
   const max = media ? 1024 : 4096;
   if (!text && !media) throw new BroadcastInputError("Введите текст или добавьте файл.");
   if (text.length > max) throw new BroadcastInputError(`Максимум ${max} символов для этого сообщения.`);
-  return { id: body.id, text, label, buttonUrl, media, mime };
+  const payload = { text, ...(buttonUrl ? { button: { text: label, url: buttonUrl } } : {}) };
+  return { id: body.id, payload, media, mime };
 }
 
 export async function listBroadcasts(token: string) {
@@ -74,8 +124,8 @@ export async function listBroadcasts(token: string) {
   return rows;
 }
 
-export async function queueBroadcast(token: string, ownerIds: number[], body: Record<string, unknown>) {
-  const message = parseBroadcast(body);
+export async function queueBroadcast(token: string, ownerIds: number[], body: Record<string, unknown>, file?: File | null) {
+  const message = await parseBroadcast(body, file);
   const db = getPool();
   const bot = botId(token);
   const existing = await db.query("SELECT id FROM app_broadcasts WHERE id=$1 AND bot_id=$2", [message.id, bot]);
@@ -85,15 +135,11 @@ export async function queueBroadcast(token: string, ownerIds: number[], body: Re
   if (body.expectedAudience !== recipients.length) {
     throw new BroadcastInputError("Число получателей изменилось. Обновите список и откройте предпросмотр ещё раз.");
   }
-  const payload = {
-    text: message.text,
-    ...(message.buttonUrl ? { button: { text: message.label, url: message.buttonUrl } } : {}),
-  };
   try {
     await db.query(
       `INSERT INTO app_broadcasts (id, bot_id, payload, media, mime, recipients)
        VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO NOTHING`,
-      [message.id, bot, payload, message.media, message.mime, recipients],
+      [message.id, bot, message.payload, message.media, message.mime, recipients],
     );
   } catch (error) {
     if ((error as { code?: string }).code === "23505") throw new BroadcastInputError("Предыдущая рассылка ещё идёт.");
@@ -114,6 +160,13 @@ type Job = {
   consecutive_unknown: number;
 };
 type Outcome = { state: "sent" | "unavailable" | "failed" | "unknown" | "retry" | "halt"; fileId?: string; reason?: string; retryAfter?: number };
+
+export async function sendBroadcastTest(token: string, recipient: number, body: Record<string, unknown>, file?: File | null) {
+  const message = await parseBroadcast(body, file);
+  return deliver(token, {
+    ...message, file_id: null, recipients: [String(recipient)], next_index: 0, consecutive_unknown: 0,
+  });
+}
 
 async function deliver(token: string, job: Job): Promise<Outcome> {
   const spec = job.mime ? mediaTypes.get(job.mime) : undefined;
@@ -139,7 +192,7 @@ async function deliver(token: string, job: Job): Promise<Outcome> {
   }
   try {
     const response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
-      ...init, method: "POST", signal: AbortSignal.timeout(field && !job.file_id ? 45_000 : 10_000),
+      ...init, method: "POST", signal: AbortSignal.timeout(field && !job.file_id ? 100_000 : 10_000),
     });
     const reply = await response.json();
     if (response.ok && reply?.ok && Number.isInteger(reply.result?.message_id)) {

@@ -17,11 +17,7 @@ type Job = {
 };
 type Broadcasts = { available: boolean; audience: number; jobs: Job[] };
 type Preview = { id: string; audience: number; text: string; label: string; url: string; file: File | null };
-const maxBytes: Record<string, number> = {
-  "image/jpeg": 5 * 1024 * 1024,
-  "image/png": 5 * 1024 * 1024,
-  "video/mp4": 10 * 1024 * 1024,
-};
+const mediaTypes = new Set(["image/jpeg", "image/png", "video/mp4"]);
 const reasons: Record<string, string> = {
   bot_token_rejected: "Telegram отклонил токен бота.",
   telegram_unavailable: "Telegram не подтвердил несколько отправок подряд.",
@@ -29,15 +25,6 @@ const reasons: Record<string, string> = {
   message_too_long: "Telegram отклонил сообщение из-за длины текста.",
   missing_media: "Файл рассылки недоступен.",
 };
-
-function readDataUrl(file: File) {
-  return new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error("Не удалось прочитать файл."));
-    reader.readAsDataURL(file);
-  });
-}
 
 export default function OwnerBroadcast({ token }: { token: string }) {
   const [data, setData] = useState<Broadcasts | null>(null);
@@ -51,7 +38,8 @@ export default function OwnerBroadcast({ token }: { token: string }) {
   const [preview, setPreview] = useState<Preview | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [sending, setSending] = useState(false);
+  const [sending, setSending] = useState<"test" | "all" | null>(null);
+  const [testNotice, setTestNotice] = useState("");
   const busy = useRef(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const acceptedId = useRef<string | null>(null);
@@ -89,6 +77,7 @@ export default function OwnerBroadcast({ token }: { token: string }) {
 
   function openPreview() {
     setError("");
+    setTestNotice("");
     const clean = { text: text.trim(), label: label.trim(), url: url.trim() };
     if (!clean.text && !file) return setError("Введите текст или добавьте файл.");
     if (clean.text.length > maxText) return setError(`Сократите текст до ${maxText} символов.`);
@@ -105,20 +94,25 @@ export default function OwnerBroadcast({ token }: { token: string }) {
     setPreview({ id: crypto.randomUUID(), audience: data.audience, ...clean, file });
   }
 
-  async function send() {
+  async function send(mode: "test" | "all") {
     if (!preview || busy.current) return;
     busy.current = true;
-    setSending(true);
+    setSending(mode);
     setError("");
+    setTestNotice("");
     try {
-      await referralApi(token, "/admin/broadcasts", {
-        id: preview.id,
-        expectedAudience: preview.audience,
-        text: preview.text,
-        buttonLabel: preview.label,
-        buttonUrl: preview.url,
-        media: preview.file ? await readDataUrl(preview.file) : undefined,
-      });
+      const form = new FormData();
+      form.set("id", preview.id);
+      form.set("expectedAudience", String(preview.audience));
+      form.set("text", preview.text);
+      form.set("buttonLabel", preview.label);
+      form.set("buttonUrl", preview.url);
+      if (preview.file) form.set("file", preview.file);
+      await referralApi(token, mode === "test" ? "/admin/broadcasts/test" : "/admin/broadcasts", form);
+      if (mode === "test") {
+        setTestNotice("Тест отправлен. Проверьте личный чат с ботом.");
+        return;
+      }
       acceptedId.current = preview.id;
       setPreview(null);
       setText("");
@@ -129,11 +123,12 @@ export default function OwnerBroadcast({ token }: { token: string }) {
       setNotice("Рассылка запущена. Можно закрыть админку, отправка продолжится.");
     } catch (e) {
       setError(e instanceof Error && e.name === "ReferralApiError" ? e.message
+        : mode === "test" ? "Не получили подтверждение. Проверьте личный чат с ботом перед повтором."
         : "Ответ о запуске не получен. Проверьте историю. Повтор в этом окне использует тот же номер рассылки.");
     } finally {
       busy.current = false;
-      setSending(false);
-      setReload(n => n + 1);
+      setSending(null);
+      if (mode === "all") setReload(n => n + 1);
     }
   }
 
@@ -149,14 +144,14 @@ export default function OwnerBroadcast({ token }: { token: string }) {
           <textarea className="input vx-in" rows={6} maxLength={4096} value={text} onChange={event => setText(event.target.value)} />
         </label>
         <small className="vx-muted">{text.length} / {maxText} символов</small>
-        <label>Фото или видео <small className="vx-muted">JPG/PNG до 5 МБ, MP4 до 10 МБ</small>
+        <label>Фото или видео <small className="vx-muted">Лимиты Telegram: JPG/PNG до 10 МБ, MP4 до 50 МБ</small>
           <input ref={fileInput} className="input vx-in" type="file" accept="image/jpeg,image/png,video/mp4" onChange={event => {
             const selected = event.target.files?.[0] ?? null;
             setError("");
-            if (selected && (!maxBytes[selected.type] || !selected.size || selected.size > maxBytes[selected.type])) {
+            if (selected && (!mediaTypes.has(selected.type) || !selected.size)) {
               setFile(null);
               event.target.value = "";
-              setError("Выберите JPG или PNG до 5 МБ либо MP4 до 10 МБ.");
+              setError("Выберите JPG, PNG или MP4.");
               return;
             }
             setFile(selected);
@@ -193,7 +188,7 @@ export default function OwnerBroadcast({ token }: { token: string }) {
         </article>;
       })}
     </div>}
-    {preview && <OwnerDialog title="Предпросмотр рассылки" busy={sending} className="adx-broadcast-dialog" onClose={() => {
+    {preview && <OwnerDialog title="Предпросмотр рассылки" busy={!!sending} className="adx-broadcast-dialog" onClose={() => {
       setPreview(null);
       setError("");
     }}>
@@ -205,10 +200,12 @@ export default function OwnerBroadcast({ token }: { token: string }) {
         {preview.label && <a className="btn" href={preview.url} target="_blank" rel="noreferrer">{preview.label} ↗</a>}
       </div>
       <p>Сообщение будет отправлено от бота в личные чаты. Получателей: <b>{preview.audience}</b>.</p>
+      {testNotice && <p role="status">{testNotice}</p>}
       {error && <p role="alert">{error}</p>}
-      <footer className="adx-dialogFooter">
-        <button type="button" className="btn" onClick={() => { setPreview(null); setError(""); }} disabled={sending}>Назад</button>
-        <button type="button" className="btn adx-newClient" onClick={() => void send()} disabled={sending}>{sending ? "Запускаем…" : "Отправить всем"}</button>
+      <footer className="adx-dialogFooter adx-broadcast-actions">
+        <button type="button" className="btn" onClick={() => { setPreview(null); setError(""); }} disabled={!!sending}>Назад</button>
+        <button type="button" className="btn" onClick={() => void send("test")} disabled={!!sending}>{sending === "test" ? "Отправляем тест…" : "Отправить тест себе"}</button>
+        <button type="button" className="btn adx-newClient" onClick={() => void send("all")} disabled={!!sending}>{sending === "all" ? "Запускаем…" : "Отправить всем"}</button>
       </footer>
     </OwnerDialog>}
   </section>;

@@ -47,7 +47,14 @@ export class ReferralApiError extends Error {
 }
 export async function referralApi<T>(token: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const auth: Record<string, string> = token.startsWith("adminkey:") ? { "x-admin-key": token.slice(9) } : { "x-telegram-init-data": token };
-  const response = await fetch(`/api${path}`, { method: body === undefined ? "GET" : "POST", cache: "no-store", headers: { ...auth, "content-type": "application/json" } as Record<string, string>, body: body === undefined ? undefined : JSON.stringify(body), signal });
+  const multipart = body instanceof FormData;
+  const response = await fetch(`/api${path}`, {
+    method: body === undefined ? "GET" : "POST",
+    cache: "no-store",
+    headers: multipart ? auth : { ...auth, "content-type": "application/json" },
+    body: multipart ? body : body === undefined ? undefined : JSON.stringify(body),
+    signal,
+  });
   const data = await response.json();
   if (!response.ok || !data.ok) throw new ReferralApiError(String(data.error || "request_failed"), typeof data.requestId === "string" ? data.requestId : undefined);
   return data as T;

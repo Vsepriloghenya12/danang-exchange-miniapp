@@ -11,4 +11,5 @@
 .adx-broadcast-message p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .adx-broadcast-message img, .adx-broadcast-message video { display: block; width: 100%; max-height: 36vh; object-fit: contain; border-radius: 8px; }
 .adx-broadcast-message a { display: block; text-align: center; margin-top: 8px; }
+.adx-broadcast-actions { flex-wrap: wrap; }
 @media (max-width: 580px) { .adx-broadcast-fields { grid-template-columns: minmax(0, 1fr); } }

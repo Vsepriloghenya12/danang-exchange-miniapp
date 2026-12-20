@@ -11,7 +11,7 @@ import { createApiRouter } from "./routes.js";
 import { createBot } from "./bot.js";
 import { startMarketUpdater } from "./marketRates.js";
 import { ensureSchema, HAS_DATABASE } from "./db.js";
-import { startBroadcastWorker } from "./broadcast.js";
+import { isBroadcastUpload, startBroadcastWorker } from "./broadcast.js";
 import { appLog, errorDetails, telegramDetails } from "./diagnostics.js";
 
 dotenv.config();
@@ -140,13 +140,20 @@ function logBotError(error: unknown) {
   appLog("error", "bot_error", response ? telegramDetails(response) : errorDetails(error));
 }
 
+const parseApiJson = express.json({ limit: "15mb" });
+const parseRegularApiBody: express.RequestHandler = (req, res, next) => {
+  // Broadcast routes authenticate the owner before accepting big files.
+  if (isBroadcastUpload(req)) return next();
+  return parseApiJson(req, res, next);
+};
+
 async function startApiOnly() {
   if (HAS_DATABASE) await ensureSchema();
   startBroadcastWorker(BOT_TOKEN);
 
   const app = express();
   app.use(cors());
-  app.use(express.json({ limit: "15mb" }));
+  app.use(parseRegularApiBody);
   httpLogger(app);
 
   // market snapshot updater (used by calculator)
@@ -256,7 +263,7 @@ async function startMonolith() {
 
   const app = express();
   app.use(cors());
-  app.use(express.json({ limit: "15mb" }));
+  app.use(parseRegularApiBody);
   httpLogger(app);
 
   startMarketUpdater();
