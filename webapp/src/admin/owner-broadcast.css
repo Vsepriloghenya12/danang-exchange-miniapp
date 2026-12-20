@@ -3,6 +3,7 @@
 .adx-broadcast label { display: grid; gap: 6px; min-width: 0; }
 .adx-broadcast textarea { resize: vertical; }
 .adx-broadcast-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 12px; }
+.adx-broadcast-audience { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
 .adx-broadcast-footer, .adx-broadcast-attachment { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .adx-broadcast-attachment span { overflow-wrap: anywhere; }
 .adx-broadcast-job { display: grid; gap: 6px; border-top: 1px solid #8884; padding: 12px 0; }

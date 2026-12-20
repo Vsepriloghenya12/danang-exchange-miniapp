@@ -1,6 +1,6 @@
 import express from "express";
 import { randomUUID } from "node:crypto";
-import { broadcastAudience, BroadcastInputError, broadcastsAvailable, listBroadcasts, parseBroadcastUpload, queueBroadcast, readBroadcastUpload, sendBroadcastTest } from "./broadcast.js";
+import { broadcastAudience, BroadcastInputError, broadcastsAvailable, listBroadcasts, parseBroadcastFilter, parseBroadcastUpload, queueBroadcast, readBroadcastUpload, sendBroadcastTest } from "./broadcast.js";
 import { appLog, errorDetails, logApiRequest, logClientReport, telegramDetails } from "./diagnostics.js";
 import { minimumVndSellAmount } from "./domain/exchangeMinimum.js";
 import * as fs from "node:fs";
@@ -334,9 +334,13 @@ export function createApiRouter(opts: {
     res.setHeader("Cache-Control", "no-store");
     if (!broadcastsAvailable()) return res.json({ ok: true, available: false, audience: 0, jobs: [] });
     try {
-      const [audience, jobs] = await Promise.all([broadcastAudience(broadcastOwners), listBroadcasts(opts.botToken)]);
-      return res.json({ ok: true, available: true, audience: audience.length, jobs });
+      const filter = parseBroadcastFilter(req.query.segment, req.query.days);
+      const [{ recipients, audienceKey }, jobs] = await Promise.all([
+        broadcastAudience(broadcastOwners, filter), listBroadcasts(opts.botToken),
+      ]);
+      return res.json({ ok: true, available: true, audience: recipients.length, audienceKey, jobs });
     } catch (error) {
+      if (error instanceof BroadcastInputError) return res.status(400).json({ ok: false, error: error.message });
       appLog("error", "broadcast_read_error", errorDetails(error));
       return res.status(500).json({ ok: false, error: "Не удалось загрузить рассылки." });
     }

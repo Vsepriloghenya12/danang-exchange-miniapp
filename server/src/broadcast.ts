@@ -1,10 +1,15 @@
+import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import express from "express";
 import type { Request, Response, NextFunction } from "express";
 import { Agent } from "undici";
 import { getPool, HAS_DATABASE } from "./db.js";
 import { appLog, errorDetails, telegramDetails } from "./diagnostics.js";
-import { readStore, normUsername } from "./store.js";
+import {
+  BROADCAST_AUDIENCES, BROADCAST_PERIODS, usesBroadcastPeriod,
+  type BroadcastFilter, type BroadcastSegment,
+} from "./domain/broadcastAudience.js";
+import { normalizeStatus, readStore, normUsername } from "./store.js";
 
 const production = "1388847b-0687-4408-baee-eb90d31ddfb0";
 const mediaTypes = new Map([
@@ -38,17 +43,68 @@ export const broadcastsAvailable = () => HAS_DATABASE &&
   (!process.env.RAILWAY_ENVIRONMENT_ID || process.env.RAILWAY_ENVIRONMENT_ID === production);
 const botId = (token: string) => token.split(":")[0];
 
-export async function broadcastAudience(ownerIds: number[]) {
+export class BroadcastInputError extends Error {}
+
+export function parseBroadcastFilter(value: unknown, period: unknown): BroadcastFilter {
+  const segment = value ?? "all";
+  if (typeof segment !== "string" || !Object.hasOwn(BROADCAST_AUDIENCES, segment)) {
+    throw new BroadcastInputError("Выберите аудиторию рассылки.");
+  }
+  const selected = segment as BroadcastSegment;
+  if (!usesBroadcastPeriod(selected)) return { segment: selected };
+  const days = BROADCAST_PERIODS.find(days => period === days || period === String(days));
+  if (!days) throw new BroadcastInputError("Выберите период для этой аудитории.");
+  return { segment: selected, days };
+}
+
+export async function broadcastAudience(ownerIds: number[], filter: BroadcastFilter) {
   const store = await readStore();
   const staff = new Set([...ownerIds, ...(store.config.adminTgIds ?? [])]);
   const blacklist = new Set((store.config.blacklistUsernames ?? []).map(normUsername));
-  return [...new Set(Object.values(store.users)
+  const eligible = Object.values(store.users)
     .filter(user => Number.isSafeInteger(user.tg_id) && user.tg_id > 0 && !staff.has(user.tg_id) &&
-      !(user.username && blacklist.has(normUsername(user.username))))
-    .map(user => user.tg_id))];
+      !(user.username && blacklist.has(normUsername(user.username))));
+  const { segment, days } = filter;
+  const now = Date.now();
+  const cutoff = now - (days ?? 0) * 86_400_000;
+  const lastExchange = new Map<number, number>();
+  if (segment === "opened_no_exchange" || segment === "inactive") {
+    for (const request of store.requests) {
+      if (request.state !== "done") continue;
+      const completedAt = [request.funds_received_at, request.state_updated_at, request.created_at]
+        .map(date => Date.parse(date ?? "")).find(Number.isFinite);
+      if (completedAt !== undefined && completedAt > (lastExchange.get(request.from.id) ?? -Infinity)) {
+        lastExchange.set(request.from.id, completedAt);
+      }
+    }
+  }
+  let viewers = new Set<number>();
+  if (segment === "rates" || segment === "opened_no_exchange") {
+    const viewingRates = segment === "rates";
+    const { rows } = await getPool().query<{ tg_id: string }>(
+      `SELECT DISTINCT tg_id FROM app_events
+       WHERE event_name = $1 AND ts >= $2 AND ts <= $3 AND tg_id IS NOT NULL
+         AND (NOT $4::boolean OR props->>'surface' = 'all')`,
+      [viewingRates ? "rates_view" : "app_open", new Date(cutoff), new Date(now), viewingRates],
+    );
+    viewers = new Set(rows.map(row => Number(row.tg_id)));
+  }
+  const matching = eligible.filter(user => {
+    const last = lastExchange.get(user.tg_id);
+    switch (segment) {
+      case "all": return true;
+      case "standard":
+      case "silver":
+      case "gold": return normalizeStatus(user.status) === segment;
+      case "rates": return viewers.has(user.tg_id);
+      case "opened_no_exchange": return viewers.has(user.tg_id) && (last === undefined || last < cutoff);
+      case "inactive": return last !== undefined && last < cutoff;
+    }
+  });
+  const recipients = [...new Set(matching.map(user => user.tg_id))].sort((a, b) => a - b);
+  const audienceKey = createHash("sha256").update(JSON.stringify([segment, days, recipients])).digest("hex");
+  return { recipients, audienceKey };
 }
-
-export class BroadcastInputError extends Error {}
 
 export async function readBroadcastUpload(req: Request) {
   if (!req.is("multipart/form-data")) return { body: req.body as Record<string, unknown> };
@@ -66,6 +122,7 @@ export async function readBroadcastUpload(req: Request) {
   const body: Record<string, unknown> = {
     id: form.get("id"), text: form.get("text"), buttonLabel: form.get("buttonLabel"), buttonUrl: form.get("buttonUrl"),
     expectedAudience: Number(form.get("expectedAudience")),
+    segment: form.get("segment"), days: form.get("days"), audienceKey: form.get("audienceKey"),
   };
   return { body, file };
 }
@@ -121,7 +178,7 @@ async function parseBroadcast(body: Record<string, unknown> | undefined, file?: 
 export async function listBroadcasts(token: string) {
   const { rows } = await getPool().query(
     `SELECT id, created_at, left(payload->>'text', 120) AS text, state, sent, failed, unavailable, unknown,
-       cardinality(recipients) AS total, reason
+       cardinality(recipients) AS total, reason, payload->'audience' AS audience
      FROM app_broadcasts WHERE bot_id=$1 ORDER BY created_at DESC LIMIT 15`, [botId(token)]
   );
   return rows;
@@ -133,22 +190,24 @@ export async function queueBroadcast(token: string, ownerIds: number[], body: Re
   const bot = botId(token);
   const existing = await db.query("SELECT id FROM app_broadcasts WHERE id=$1 AND bot_id=$2", [message.id, bot]);
   if (existing.rows.length) return message.id;
-  const recipients = await broadcastAudience(ownerIds);
+  const filter = parseBroadcastFilter(body.segment, body.days);
+  const { recipients, audienceKey } = await broadcastAudience(ownerIds, filter);
   if (!recipients.length) throw new BroadcastInputError("Нет клиентов для рассылки.");
-  if (body.expectedAudience !== recipients.length) {
-    throw new BroadcastInputError("Число получателей изменилось. Обновите список и откройте предпросмотр ещё раз.");
+  const hasPreviewKey = body.segment != null || body.days != null || body.audienceKey != null;
+  if (body.expectedAudience !== recipients.length || (hasPreviewKey && body.audienceKey !== audienceKey)) {
+    throw new BroadcastInputError("Список получателей изменился. Вернитесь к форме и откройте предпросмотр заново.");
   }
   try {
     await db.query(
       `INSERT INTO app_broadcasts (id, bot_id, payload, media, mime, recipients)
        VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO NOTHING`,
-      [message.id, bot, message.payload, message.media, message.mime, recipients],
+      [message.id, bot, { ...message.payload, audience: filter }, message.media, message.mime, recipients],
     );
   } catch (error) {
     if ((error as { code?: string }).code === "23505") throw new BroadcastInputError("Предыдущая рассылка ещё идёт.");
     throw error;
   }
-  appLog("info", "broadcast_queued", { broadcastId: message.id, recipients: recipients.length });
+  appLog("info", "broadcast_queued", { broadcastId: message.id, recipients: recipients.length, ...filter });
   return message.id;
 }
 

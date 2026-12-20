@@ -1,6 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import OwnerDialog from "./OwnerDialog";
 import { referralApi } from "../lib/referrals";
+import {
+  BROADCAST_AUDIENCES, BROADCAST_PERIODS, usesBroadcastPeriod,
+  type BroadcastFilter, type BroadcastPeriod, type BroadcastSegment,
+} from "../../../server/src/domain/broadcastAudience";
 import "./owner-broadcast.css";
 
 type Job = {
@@ -14,10 +18,19 @@ type Job = {
   unavailable: number;
   unknown: number;
   reason?: string;
+  audience?: BroadcastFilter | null;
 };
-type Broadcasts = { available: boolean; audience: number; jobs: Job[] };
-type Preview = { id: string; audience: number; text: string; label: string; url: string; file: File | null };
+type Broadcasts = { available: boolean; audience: number; audienceKey?: string; jobs: Job[] };
+type Preview = {
+  id: string; audience: number; audienceKey: string; filter: BroadcastFilter;
+  text: string; label: string; url: string; file: File | null;
+};
 const mediaTypes = new Set(["image/jpeg", "image/png", "video/mp4"]);
+const audienceHelp: Partial<Record<BroadcastSegment, string>> = {
+  rates: "Клиенты, которые открывали полный список курсов за выбранный период.",
+  opened_no_exchange: "Клиенты, которые заходили в мини-приложение за выбранный период и за это время не завершили ни одного обмена.",
+  inactive: "Клиенты, у которых был хотя бы один завершённый обмен, а последний был раньше выбранного периода.",
+};
 const reasons: Record<string, string> = {
   bot_token_rejected: "Telegram отклонил токен бота.",
   telegram_unavailable: "Telegram не подтвердил несколько отправок подряд.",
@@ -26,8 +39,14 @@ const reasons: Record<string, string> = {
   missing_media: "Файл рассылки недоступен.",
 };
 
+function audienceLabel(filter: BroadcastFilter) {
+  return BROADCAST_AUDIENCES[filter.segment] + (filter.days ? ` · ${filter.days} дн.` : "");
+}
+
 export default function OwnerBroadcast({ token }: { token: string }) {
-  const [data, setData] = useState<Broadcasts | null>(null);
+  const [data, setData] = useState<(Broadcasts & { query: string }) | null>(null);
+  const [segment, setSegment] = useState<BroadcastSegment>("all");
+  const [period, setPeriod] = useState<BroadcastPeriod>(30);
   const [loadError, setLoadError] = useState("");
   const [reload, setReload] = useState(0);
   const [text, setText] = useState("");
@@ -45,6 +64,9 @@ export default function OwnerBroadcast({ token }: { token: string }) {
   const acceptedId = useRef<string | null>(null);
   const maxText = file ? 1024 : 4096;
   const running = data?.jobs.some(job => job.state === "running") ?? false;
+  const days = usesBroadcastPeriod(segment) ? period : undefined;
+  const query = `segment=${segment}${days ? `&days=${days}` : ""}`;
+  const currentAudience = data?.available && data.query === query && data.audienceKey ? data : null;
 
   useEffect(() => {
     let active = true;
@@ -53,9 +75,9 @@ export default function OwnerBroadcast({ token }: { token: string }) {
       if (loading) return;
       loading = true;
       try {
-        const result = await referralApi<Broadcasts>(token, "/admin/broadcasts", undefined, AbortSignal.timeout(10_000));
+        const result = await referralApi<Broadcasts>(token, `/admin/broadcasts?${query}`, undefined, AbortSignal.timeout(10_000));
         if (active) {
-          setData(result);
+          setData({ ...result, query });
           setLoadError("");
           if (acceptedId.current && result.jobs.some(job => job.id === acceptedId.current)) acceptedId.current = null;
         }
@@ -66,7 +88,7 @@ export default function OwnerBroadcast({ token }: { token: string }) {
     void refresh();
     const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, running ? 3_000 : 30_000);
     return () => { active = false; window.clearInterval(timer); };
-  }, [token, reload, running]);
+  }, [token, reload, running, query]);
 
   useEffect(() => {
     if (!file) { setMediaUrl(""); return; }
@@ -90,12 +112,15 @@ export default function OwnerBroadcast({ token }: { token: string }) {
         return setError("Ссылка кнопки должна начинаться с https://.");
       }
     }
-    if (!data?.available || !data.audience || running || acceptedId.current) return;
-    setPreview({ id: crypto.randomUUID(), audience: data.audience, ...clean, file });
+    if (!currentAudience?.audienceKey || loadError) return;
+    setPreview({
+      id: crypto.randomUUID(), audience: currentAudience.audience, audienceKey: currentAudience.audienceKey,
+      filter: { segment, days }, ...clean, file,
+    });
   }
 
   async function send(mode: "test" | "all") {
-    if (!preview || busy.current) return;
+    if (!preview || busy.current || (mode === "all" && (!preview.audience || running || acceptedId.current))) return;
     busy.current = true;
     setSending(mode);
     setError("");
@@ -103,7 +128,12 @@ export default function OwnerBroadcast({ token }: { token: string }) {
     try {
       const form = new FormData();
       form.set("id", preview.id);
-      form.set("expectedAudience", String(preview.audience));
+      if (mode === "all") {
+        form.set("expectedAudience", String(preview.audience));
+        form.set("audienceKey", preview.audienceKey);
+        form.set("segment", preview.filter.segment);
+        if (preview.filter.days) form.set("days", String(preview.filter.days));
+      }
       form.set("text", preview.text);
       form.set("buttonLabel", preview.label);
       form.set("buttonUrl", preview.url);
@@ -137,9 +167,21 @@ export default function OwnerBroadcast({ token }: { token: string }) {
       <h3>Рассылка в личку</h3>
       <p className="vx-muted">Бот отправит сообщение клиентам в личные чаты. Если человек не запускал бота или заблокировал его, сообщение не доставится.</p>
       {loadError && <p role="alert">{loadError} <button type="button" className="btn" onClick={() => setReload(n => n + 1)}>Обновить</button></p>}
-      {!data && !loadError && <p role="status">Загружаем получателей…</p>}
       {data && !data.available && <p role="status">Массовая отправка доступна только в рабочем приложении с базой данных.</p>}
       <form onSubmit={event => { event.preventDefault(); openPreview(); }}>
+        <div className="adx-broadcast-fields adx-broadcast-audience">
+          <label>Кому отправить
+            <select className="input vx-in" value={segment} onChange={event => setSegment(event.target.value as BroadcastSegment)}>
+              {Object.entries(BROADCAST_AUDIENCES).map(([value, name]) => <option key={value} value={value}>{name}</option>)}
+            </select>
+          </label>
+          {days && <label>Период
+            <select className="input vx-in" value={days} onChange={event => setPeriod(Number(event.target.value) as BroadcastPeriod)}>
+              {BROADCAST_PERIODS.map(value => <option key={value} value={value}>Последние {value} дней</option>)}
+            </select>
+          </label>}
+        </div>
+        {audienceHelp[segment] && <small className="vx-muted">{audienceHelp[segment]}</small>}
         <label>Текст сообщения
           <textarea className="input vx-in" rows={6} maxLength={4096} value={text} onChange={event => setText(event.target.value)} />
         </label>
@@ -169,8 +211,12 @@ export default function OwnerBroadcast({ token }: { token: string }) {
         {!preview && error && <p role="alert">{error}</p>}
         {notice && <p role="status">{notice}</p>}
         <div className="adx-broadcast-footer">
-          <span>{running ? "Идёт текущая рассылка" : data?.available ? `Получателей: ${data.audience}` : ""}</span>
-          <button type="submit" className="btn adx-newClient" disabled={!data?.available || !data.audience || !!running || !!acceptedId.current || !!loadError}>Предпросмотр</button>
+          <div aria-live="polite">
+            {!loadError && (currentAudience ? `Получателей: ${currentAudience.audience.toLocaleString("ru-RU")}`
+              : data?.available !== false ? "Загружаем получателей…" : "")}
+            {running && <div className="vx-muted">Идёт текущая рассылка</div>}
+          </div>
+          <button type="submit" className="btn adx-newClient" disabled={!currentAudience || !!loadError}>Предпросмотр</button>
         </div>
       </form>
     </div>
@@ -181,6 +227,7 @@ export default function OwnerBroadcast({ token }: { token: string }) {
         const processed = job.sent + job.failed + job.unavailable + job.unknown;
         return <article className="adx-broadcast-job" key={job.id}>
           <div className="adx-broadcast-footer"><strong>{job.text || "Сообщение с файлом"}</strong><time dateTime={job.created_at}>{new Date(job.created_at).toLocaleString("ru-RU")}</time></div>
+          {job.audience && <small className="vx-muted">{audienceLabel(job.audience)}</small>}
           {job.state === "running" && <progress aria-label="Обработано получателей" value={processed} max={job.total} />}
           <div>{job.state === "running" ? "Отправляется" : job.state === "done" ? "Завершена" : "Остановлена"} · Обработано {processed} из {job.total}</div>
           <small className="vx-muted">Доставлено: {job.sent} · Недоступно: {job.unavailable} · Ошибок: {job.failed} · Без подтверждения: {job.unknown}</small>
@@ -199,13 +246,15 @@ export default function OwnerBroadcast({ token }: { token: string }) {
         {preview.text && <p>{preview.text}</p>}
         {preview.label && <a className="btn" href={preview.url} target="_blank" rel="noreferrer">{preview.label} ↗</a>}
       </div>
-      <p>Сообщение будет отправлено от бота в личные чаты. Получателей: <b>{preview.audience}</b>.</p>
+      <p>{audienceLabel(preview.filter)} · Получателей: <b>{preview.audience.toLocaleString("ru-RU")}</b>.</p>
       {testNotice && <p role="status">{testNotice}</p>}
       {error && <p role="alert">{error}</p>}
       <footer className="adx-dialogFooter adx-broadcast-actions">
         <button type="button" className="btn" onClick={() => { setPreview(null); setError(""); }} disabled={!!sending}>Назад</button>
         <button type="button" className="btn" onClick={() => void send("test")} disabled={!!sending}>{sending === "test" ? "Отправляем тест…" : "Отправить тест себе"}</button>
-        <button type="button" className="btn adx-newClient" onClick={() => void send("all")} disabled={!!sending}>{sending === "all" ? "Запускаем…" : "Отправить всем"}</button>
+        <button type="button" className="btn adx-newClient" onClick={() => void send("all")} disabled={!!sending || !preview.audience || running || !!acceptedId.current}>
+          {sending === "all" ? "Запускаем…" : "Отправить выбранным"}
+        </button>
       </footer>
     </OwnerDialog>}
   </section>;
