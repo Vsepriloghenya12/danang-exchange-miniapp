@@ -1,5 +1,6 @@
 import express from "express";
 import { randomUUID } from "node:crypto";
+import { broadcastAudience, BroadcastInputError, broadcastsAvailable, listBroadcasts, queueBroadcast } from "./broadcast.js";
 import { appLog, errorDetails, logApiRequest, logClientReport, telegramDetails } from "./diagnostics.js";
 import { minimumVndSellAmount } from "./domain/exchangeMinimum.js";
 import * as fs from "node:fs";
@@ -308,6 +309,38 @@ export function createApiRouter(opts: {
     if (!a.isAdmin) throw new Error("not_admin");
     return a;
   }
+
+  const broadcastOwners = [...(opts.ownerTgIds ?? []), ...(opts.ownerTgId ? [opts.ownerTgId] : [])];
+
+  router.get("/admin/broadcasts", async (req, res) => {
+    try {
+      if (!(await requireAdmin(req)).isOwner) return res.sendStatus(403);
+    } catch { return res.sendStatus(401); }
+    res.setHeader("Cache-Control", "no-store");
+    if (!broadcastsAvailable()) return res.json({ ok: true, available: false, audience: 0, jobs: [] });
+    try {
+      const [audience, jobs] = await Promise.all([broadcastAudience(broadcastOwners), listBroadcasts(opts.botToken)]);
+      return res.json({ ok: true, available: true, audience: audience.length, jobs });
+    } catch (error) {
+      appLog("error", "broadcast_read_error", errorDetails(error));
+      return res.status(500).json({ ok: false, error: "Не удалось загрузить рассылки." });
+    }
+  });
+
+  router.post("/admin/broadcasts", async (req, res) => {
+    try {
+      if (!(await requireAdmin(req)).isOwner) return res.sendStatus(403);
+    } catch { return res.sendStatus(401); }
+    if (!broadcastsAvailable()) return res.status(503).json({ ok: false, error: "Рассылка в этом окружении недоступна." });
+    try {
+      const id = await queueBroadcast(opts.botToken, broadcastOwners, req.body);
+      return res.status(202).json({ ok: true, id });
+    } catch (error) {
+      if (error instanceof BroadcastInputError) return res.status(400).json({ ok: false, error: error.message });
+      appLog("error", "broadcast_queue_error", errorDetails(error));
+      return res.status(500).json({ ok: false, error: "Не удалось подтвердить запуск. Проверьте историю рассылок." });
+    }
+  });
 
   router.get("/health", async (_req, res) => res.json({ ok: true }));
 

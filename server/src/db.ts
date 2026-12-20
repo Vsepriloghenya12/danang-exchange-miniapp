@@ -59,6 +59,29 @@ export async function ensureSchema() {
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_app_events_tg ON app_events(tg_id);`);
   await pool.query(`ALTER TABLE app_events ADD COLUMN IF NOT EXISTS event_key TEXT;`);
   await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_app_events_key ON app_events(event_key) WHERE event_key IS NOT NULL;`);
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS app_broadcasts (
+      id uuid PRIMARY KEY,
+      bot_id text NOT NULL,
+      payload jsonb NOT NULL,
+      media bytea,
+      mime text,
+      file_id text,
+      recipients bigint[] NOT NULL,
+      next_index integer NOT NULL DEFAULT 0,
+      in_flight boolean NOT NULL DEFAULT false,
+      sent integer NOT NULL DEFAULT 0,
+      failed integer NOT NULL DEFAULT 0,
+      unavailable integer NOT NULL DEFAULT 0,
+      unknown integer NOT NULL DEFAULT 0,
+      consecutive_unknown integer NOT NULL DEFAULT 0,
+      state text NOT NULL DEFAULT 'running',
+      reason text,
+      retry_at timestamptz NOT NULL DEFAULT now(),
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS app_broadcasts_one_active ON app_broadcasts(bot_id) WHERE state='running';
+  `);
 
   _inited = true;
 }

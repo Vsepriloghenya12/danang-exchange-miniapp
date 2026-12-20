@@ -11,6 +11,7 @@ import { createApiRouter } from "./routes.js";
 import { createBot } from "./bot.js";
 import { startMarketUpdater } from "./marketRates.js";
 import { ensureSchema, HAS_DATABASE } from "./db.js";
+import { startBroadcastWorker } from "./broadcast.js";
 import { appLog, errorDetails, telegramDetails } from "./diagnostics.js";
 
 dotenv.config();
@@ -141,6 +142,7 @@ function logBotError(error: unknown) {
 
 async function startApiOnly() {
   if (HAS_DATABASE) await ensureSchema();
+  startBroadcastWorker(BOT_TOKEN);
 
   const app = express();
   app.use(cors());
@@ -250,6 +252,7 @@ async function startBotOnly() {
 async function startMonolith() {
   // Backward compatible: run API + bot in one service (single domain).
   if (HAS_DATABASE) await ensureSchema();
+  startBroadcastWorker(BOT_TOKEN);
 
   const app = express();
   app.use(cors());

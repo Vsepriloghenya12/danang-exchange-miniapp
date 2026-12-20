@@ -11,7 +11,9 @@ declare module "pg" {
 
   export interface PoolClient {
     query<T extends QueryResultRow = any>(text: string, params?: any[]): Promise<QueryResult<T>>;
-    release(): void;
+    once(event: "error", listener: (error: Error) => void): this;
+    removeListener(event: "error", listener: (error: Error) => void): this;
+    release(destroy?: boolean): void;
   }
 
   export class Pool {
