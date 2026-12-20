@@ -334,11 +334,11 @@ export function createApiRouter(opts: {
     res.setHeader("Cache-Control", "no-store");
     if (!broadcastsAvailable()) return res.json({ ok: true, available: false, audience: 0, jobs: [] });
     try {
-      const filter = parseBroadcastFilter(req.query.segment, req.query.days);
+      const filter = parseBroadcastFilter(req.query.segment, req.query.days, req.query.statuses);
       const [{ recipients, audienceKey }, jobs] = await Promise.all([
         broadcastAudience(broadcastOwners, filter), listBroadcasts(opts.botToken),
       ]);
-      return res.json({ ok: true, available: true, audience: recipients.length, audienceKey, jobs });
+      return res.json({ ok: true, available: true, audience: recipients.length, audienceKey, filter, jobs });
     } catch (error) {
       if (error instanceof BroadcastInputError) return res.status(400).json({ ok: false, error: error.message });
       appLog("error", "broadcast_read_error", errorDetails(error));

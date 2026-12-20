@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import OwnerDialog from "./OwnerDialog";
 import { referralApi } from "../lib/referrals";
 import {
-  BROADCAST_AUDIENCES, BROADCAST_PERIODS, usesBroadcastPeriod,
-  type BroadcastFilter, type BroadcastPeriod, type BroadcastSegment,
+  BROADCAST_ACTIVITIES, BROADCAST_AUDIENCES, BROADCAST_PERIODS, BROADCAST_STATUSES, usesBroadcastPeriod,
+  type BroadcastActivity, type BroadcastFilter, type BroadcastPeriod,
 } from "../../../server/src/domain/broadcastAudience";
 import "./owner-broadcast.css";
 
@@ -20,13 +20,13 @@ type Job = {
   reason?: string;
   audience?: BroadcastFilter | null;
 };
-type Broadcasts = { available: boolean; audience: number; audienceKey?: string; jobs: Job[] };
+type Broadcasts = { available: boolean; audience: number; audienceKey?: string; filter?: BroadcastFilter; jobs: Job[] };
 type Preview = {
   id: string; audience: number; audienceKey: string; filter: BroadcastFilter;
   text: string; label: string; url: string; file: File | null;
 };
 const mediaTypes = new Set(["image/jpeg", "image/png", "video/mp4"]);
-const audienceHelp: Partial<Record<BroadcastSegment, string>> = {
+const audienceHelp: Partial<Record<BroadcastActivity, string>> = {
   rates: "Клиенты, которые открывали полный список курсов за выбранный период.",
   opened_no_exchange: "Клиенты, которые заходили в мини-приложение за выбранный период и за это время не завершили ни одного обмена.",
   inactive: "Клиенты, у которых был хотя бы один завершённый обмен, а последний был раньше выбранного периода.",
@@ -40,12 +40,19 @@ const reasons: Record<string, string> = {
 };
 
 function audienceLabel(filter: BroadcastFilter) {
-  return BROADCAST_AUDIENCES[filter.segment] + (filter.days ? ` · ${filter.days} дн.` : "");
+  const { statuses, segment, days } = filter;
+  const selectedStatuses = statuses && statuses.length < BROADCAST_STATUSES.length
+    ? statuses.map(status => BROADCAST_AUDIENCES[status]).join(" + ") || "Статусы не выбраны"
+    : "";
+  const activity = segment === "all" && selectedStatuses ? "" : BROADCAST_AUDIENCES[segment];
+  const period = days ? (segment === "inactive" ? `больше ${days} дней` : `${days} дн.`) : "";
+  return [selectedStatuses, activity, period].filter(Boolean).join(" · ");
 }
 
 export default function OwnerBroadcast({ token }: { token: string }) {
   const [data, setData] = useState<(Broadcasts & { query: string }) | null>(null);
-  const [segment, setSegment] = useState<BroadcastSegment>("all");
+  const [statuses, setStatuses] = useState([...BROADCAST_STATUSES]);
+  const [segment, setSegment] = useState<BroadcastActivity>("all");
   const [period, setPeriod] = useState<BroadcastPeriod>(30);
   const [loadError, setLoadError] = useState("");
   const [reload, setReload] = useState(0);
@@ -65,8 +72,10 @@ export default function OwnerBroadcast({ token }: { token: string }) {
   const maxText = file ? 1024 : 4096;
   const running = data?.jobs.some(job => job.state === "running") ?? false;
   const days = usesBroadcastPeriod(segment) ? period : undefined;
-  const query = `segment=${segment}${days ? `&days=${days}` : ""}`;
-  const currentAudience = data?.available && data.query === query && data.audienceKey ? data : null;
+  const params = new URLSearchParams({ segment, statuses: statuses.join(",") });
+  if (days) params.set("days", String(days));
+  const query = params.toString();
+  const currentAudience = data?.available && data.query === query && data.audienceKey && data.filter?.statuses ? data : null;
 
   useEffect(() => {
     let active = true;
@@ -112,10 +121,10 @@ export default function OwnerBroadcast({ token }: { token: string }) {
         return setError("Ссылка кнопки должна начинаться с https://.");
       }
     }
-    if (!currentAudience?.audienceKey || loadError) return;
+    if (!currentAudience?.audienceKey || !currentAudience.filter || loadError) return;
     setPreview({
       id: crypto.randomUUID(), audience: currentAudience.audience, audienceKey: currentAudience.audienceKey,
-      filter: { segment, days }, ...clean, file,
+      filter: currentAudience.filter, ...clean, file,
     });
   }
 
@@ -132,6 +141,7 @@ export default function OwnerBroadcast({ token }: { token: string }) {
         form.set("expectedAudience", String(preview.audience));
         form.set("audienceKey", preview.audienceKey);
         form.set("segment", preview.filter.segment);
+        form.set("statuses", preview.filter.statuses?.join(",") ?? "");
         if (preview.filter.days) form.set("days", String(preview.filter.days));
       }
       form.set("text", preview.text);
@@ -169,15 +179,32 @@ export default function OwnerBroadcast({ token }: { token: string }) {
       {loadError && <p role="alert">{loadError} <button type="button" className="btn" onClick={() => setReload(n => n + 1)}>Обновить</button></p>}
       {data && !data.available && <p role="status">Массовая отправка доступна только в рабочем приложении с базой данных.</p>}
       <form onSubmit={event => { event.preventDefault(); openPreview(); }}>
+        <fieldset className="adx-broadcast-statuses">
+          <legend>Статусы клиентов</legend>
+          <div className="adx-broadcast-status-options">
+            {BROADCAST_STATUSES.map(status => <label key={status}>
+              <input type="checkbox" checked={statuses.includes(status)} onChange={event => {
+                const checked = event.target.checked;
+                setStatuses(current => BROADCAST_STATUSES.filter(value => value === status ? checked : current.includes(value)));
+              }} />
+              {BROADCAST_AUDIENCES[status]}
+            </label>)}
+          </div>
+        </fieldset>
+        {!statuses.length && <small className="vx-muted">Выберите хотя бы один статус для рассылки.</small>}
         <div className="adx-broadcast-fields adx-broadcast-audience">
-          <label>Кому отправить
-            <select className="input vx-in" value={segment} onChange={event => setSegment(event.target.value as BroadcastSegment)}>
-              {Object.entries(BROADCAST_AUDIENCES).map(([value, name]) => <option key={value} value={value}>{name}</option>)}
+          <label>Активность
+            <select className="input vx-in" value={segment} onChange={event => setSegment(event.target.value as BroadcastActivity)}>
+              {BROADCAST_ACTIVITIES.map(value => <option key={value} value={value}>
+                {value === "all" ? "Любая активность" : BROADCAST_AUDIENCES[value]}
+              </option>)}
             </select>
           </label>
           {days && <label>Период
             <select className="input vx-in" value={days} onChange={event => setPeriod(Number(event.target.value) as BroadcastPeriod)}>
-              {BROADCAST_PERIODS.map(value => <option key={value} value={value}>Последние {value} дней</option>)}
+              {BROADCAST_PERIODS.map(value => <option key={value} value={value}>
+                {segment === "inactive" ? `Больше ${value} дней` : `Последние ${value} дней`}
+              </option>)}
             </select>
           </label>}
         </div>

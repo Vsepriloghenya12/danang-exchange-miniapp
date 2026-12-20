@@ -1,6 +1,15 @@
 .adx-broadcast { display: grid; gap: 16px; max-width: 860px; }
 .adx-broadcast form { display: grid; gap: 12px; }
 .adx-broadcast label { display: grid; gap: 6px; min-width: 0; }
+.adx-broadcast-statuses { display: grid; gap: 6px; border: 0; margin: 0; padding: 0; min-width: 0; }
+.adx-broadcast-statuses legend { padding: 0; margin-bottom: 6px; }
+.adx-broadcast-status-options { display: flex; flex-wrap: wrap; gap: 8px; }
+.adx-broadcast-status-options label {
+  display: inline-flex; align-items: center; gap: 8px; cursor: pointer;
+  border: 1px solid #8885; border-radius: 8px; padding: 8px 10px;
+}
+.adx-broadcast-status-options label:has(input:checked) { background: #8494a222; border-color: #8888; }
+.adx-broadcast-status-options input { margin: 0; }
 .adx-broadcast textarea { resize: vertical; }
 .adx-broadcast-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 12px; }
 .adx-broadcast-audience { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }

@@ -6,7 +6,7 @@ import { Agent } from "undici";
 import { getPool, HAS_DATABASE } from "./db.js";
 import { appLog, errorDetails, telegramDetails } from "./diagnostics.js";
 import {
-  BROADCAST_AUDIENCES, BROADCAST_PERIODS, usesBroadcastPeriod,
+  BROADCAST_ACTIVITIES, BROADCAST_AUDIENCES, BROADCAST_PERIODS, BROADCAST_STATUSES, usesBroadcastPeriod,
   type BroadcastFilter, type BroadcastSegment,
 } from "./domain/broadcastAudience.js";
 import { normalizeStatus, readStore, normUsername } from "./store.js";
@@ -45,16 +45,29 @@ const botId = (token: string) => token.split(":")[0];
 
 export class BroadcastInputError extends Error {}
 
-export function parseBroadcastFilter(value: unknown, period: unknown): BroadcastFilter {
+export function parseBroadcastFilter(value: unknown, period: unknown, statusesValue?: unknown): BroadcastFilter {
   const segment = value ?? "all";
   if (typeof segment !== "string" || !Object.hasOwn(BROADCAST_AUDIENCES, segment)) {
     throw new BroadcastInputError("Выберите аудиторию рассылки.");
   }
   const selected = segment as BroadcastSegment;
-  if (!usesBroadcastPeriod(selected)) return { segment: selected };
-  const days = BROADCAST_PERIODS.find(days => period === days || period === String(days));
-  if (!days) throw new BroadcastInputError("Выберите период для этой аудитории.");
-  return { segment: selected, days };
+  const filter: BroadcastFilter = { segment: selected };
+  if (statusesValue != null) {
+    if (typeof statusesValue !== "string" || !BROADCAST_ACTIVITIES.some(activity => activity === selected)) {
+      throw new BroadcastInputError("Проверьте выбранные статусы и фильтр активности.");
+    }
+    const requested = statusesValue === "" ? [] : statusesValue.split(",");
+    if (!requested.every(status => BROADCAST_STATUSES.some(value => value === status))) {
+      throw new BroadcastInputError("Проверьте выбранные статусы клиентов.");
+    }
+    filter.statuses = BROADCAST_STATUSES.filter(status => requested.includes(status));
+  }
+  if (usesBroadcastPeriod(selected)) {
+    const days = BROADCAST_PERIODS.find(days => period === days || period === String(days));
+    if (!days) throw new BroadcastInputError("Выберите период для этой аудитории.");
+    filter.days = days;
+  }
+  return filter;
 }
 
 export async function broadcastAudience(ownerIds: number[], filter: BroadcastFilter) {
@@ -64,7 +77,7 @@ export async function broadcastAudience(ownerIds: number[], filter: BroadcastFil
   const eligible = Object.values(store.users)
     .filter(user => Number.isSafeInteger(user.tg_id) && user.tg_id > 0 && !staff.has(user.tg_id) &&
       !(user.username && blacklist.has(normUsername(user.username))));
-  const { segment, days } = filter;
+  const { segment, days, statuses } = filter;
   const now = Date.now();
   const cutoff = now - (days ?? 0) * 86_400_000;
   const lastExchange = new Map<number, number>();
@@ -90,6 +103,7 @@ export async function broadcastAudience(ownerIds: number[], filter: BroadcastFil
     viewers = new Set(rows.map(row => Number(row.tg_id)));
   }
   const matching = eligible.filter(user => {
+    if (statuses && !statuses.includes(normalizeStatus(user.status))) return false;
     const last = lastExchange.get(user.tg_id);
     switch (segment) {
       case "all": return true;
@@ -102,7 +116,8 @@ export async function broadcastAudience(ownerIds: number[], filter: BroadcastFil
     }
   });
   const recipients = [...new Set(matching.map(user => user.tg_id))].sort((a, b) => a - b);
-  const audienceKey = createHash("sha256").update(JSON.stringify([segment, days, recipients])).digest("hex");
+  const keyParts = statuses ? [segment, days, recipients, statuses] : [segment, days, recipients];
+  const audienceKey = createHash("sha256").update(JSON.stringify(keyParts)).digest("hex");
   return { recipients, audienceKey };
 }
 
@@ -122,7 +137,7 @@ export async function readBroadcastUpload(req: Request) {
   const body: Record<string, unknown> = {
     id: form.get("id"), text: form.get("text"), buttonLabel: form.get("buttonLabel"), buttonUrl: form.get("buttonUrl"),
     expectedAudience: Number(form.get("expectedAudience")),
-    segment: form.get("segment"), days: form.get("days"), audienceKey: form.get("audienceKey"),
+    segment: form.get("segment"), days: form.get("days"), statuses: form.get("statuses"), audienceKey: form.get("audienceKey"),
   };
   return { body, file };
 }
@@ -190,10 +205,10 @@ export async function queueBroadcast(token: string, ownerIds: number[], body: Re
   const bot = botId(token);
   const existing = await db.query("SELECT id FROM app_broadcasts WHERE id=$1 AND bot_id=$2", [message.id, bot]);
   if (existing.rows.length) return message.id;
-  const filter = parseBroadcastFilter(body.segment, body.days);
+  const filter = parseBroadcastFilter(body.segment, body.days, body.statuses);
   const { recipients, audienceKey } = await broadcastAudience(ownerIds, filter);
   if (!recipients.length) throw new BroadcastInputError("Нет клиентов для рассылки.");
-  const hasPreviewKey = body.segment != null || body.days != null || body.audienceKey != null;
+  const hasPreviewKey = body.segment != null || body.days != null || body.statuses != null || body.audienceKey != null;
   if (body.expectedAudience !== recipients.length || (hasPreviewKey && body.audienceKey !== audienceKey)) {
     throw new BroadcastInputError("Список получателей изменился. Вернитесь к форме и откройте предпросмотр заново.");
   }
@@ -207,7 +222,10 @@ export async function queueBroadcast(token: string, ownerIds: number[], body: Re
     if ((error as { code?: string }).code === "23505") throw new BroadcastInputError("Предыдущая рассылка ещё идёт.");
     throw error;
   }
-  appLog("info", "broadcast_queued", { broadcastId: message.id, recipients: recipients.length, ...filter });
+  appLog("info", "broadcast_queued", {
+    broadcastId: message.id, recipients: recipients.length,
+    segment: filter.segment, days: filter.days, statuses: filter.statuses?.join(","),
+  });
   return message.id;
 }
 
